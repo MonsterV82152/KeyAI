@@ -75,6 +75,8 @@ pub struct OnboardingState {
     /// Tools draft, saved into the config on finish.
     pub tools: ToolsConfig,
     pub web: WebKeyState,
+    /// web_fetch reader key (keyring account `tool:web_fetch:reader`).
+    pub reader: WebKeyState,
     pub new_root: String,
     pub saving: bool,
     pub error: Option<String>,
@@ -103,6 +105,7 @@ impl Default for OnboardingState {
             models_status: None,
             tools: ToolsConfig::default(),
             web: WebKeyState::default(),
+            reader: WebKeyState::default(),
             new_root: String::new(),
             saving: false,
             error: None,
@@ -545,10 +548,20 @@ fn tools(ui: &mut egui::Ui, app: &mut KeyAiApp, state: &mut OnboardingState) {
     ui.add_space(6.0);
     let mut tools = state.tools.clone();
     let mut web = state.web.clone();
+    let mut reader = state.reader.clone();
     let mut new_root = state.new_root.clone();
-    super::settings::tools_editor(ui, app, &mut tools, &mut web, &mut new_root, "ob");
+    super::settings::tools_editor(
+        ui,
+        app,
+        &mut tools,
+        &mut web,
+        &mut reader,
+        &mut new_root,
+        "ob",
+    );
     state.tools = tools;
     state.web = web;
+    state.reader = reader;
     state.new_root = new_root;
     ui.add_space(12.0);
     ui.horizontal(|ui| {

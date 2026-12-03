@@ -8,11 +8,12 @@
 use eframe::egui::{self, RichText};
 
 use crate::config::{Config, ToolsConfig};
+use crate::tools::web_fetch::READER_KEY_ACCOUNT;
 
 use super::presets::{self, PRESETS};
 use super::setup::{self, KeySource};
 use super::theme::Theme;
-use super::KeyAiApp;
+use super::{tool_account, KeyAiApp};
 
 /// Project repository. Single source of truth for the About-tab links;
 /// the README clone command and CHANGELOG release link mirror this URL.
@@ -27,9 +28,10 @@ pub enum Tab {
     About,
 }
 
-/// Web-search key editing state, shared by the settings Tools tab and the
-/// onboarding Tools step. The key itself lives in the keyring under
-/// `tool:web_search:<provider>`; nothing is written to the config.
+/// Tool-key editing state, shared by the settings Tools tab and the
+/// onboarding Tools step (web-search provider keys and the web_fetch reader
+/// key). The key itself lives in the keyring under `tool:web_search:<provider>`
+/// or `tool:web_fetch:reader`; nothing is written to the config.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct WebKeyState {
     pub input: String,
@@ -64,6 +66,8 @@ pub struct SettingsState {
     pub models_busy: bool,
     pub models_status: Option<String>,
     pub web: WebKeyState,
+    /// web_fetch reader key (keyring account `tool:web_fetch:reader`).
+    pub reader: WebKeyState,
     pub new_root: String,
     pub saving: bool,
     pub error: Option<String>,
@@ -102,6 +106,7 @@ impl SettingsState {
             models_busy: false,
             models_status: None,
             web: WebKeyState::default(),
+            reader: WebKeyState::default(),
             new_root: String::new(),
             saving: false,
             error: None,
@@ -154,10 +159,20 @@ pub fn render(ui: &mut egui::Ui, app: &mut KeyAiApp) {
             Tab::Tools => {
                 let mut tools = st.draft.tools.clone();
                 let mut web = st.web.clone();
+                let mut reader = st.reader.clone();
                 let mut new_root = st.new_root.clone();
-                tools_editor(ui, app, &mut tools, &mut web, &mut new_root, "set");
+                tools_editor(
+                    ui,
+                    app,
+                    &mut tools,
+                    &mut web,
+                    &mut reader,
+                    &mut new_root,
+                    "set",
+                );
                 st.draft.tools = tools;
                 st.web = web;
+                st.reader = reader;
                 st.new_root = new_root;
             }
             Tab::General => general_tab(ui, &mut st, theme),
@@ -563,6 +578,7 @@ pub(crate) fn tools_editor(
     app: &mut KeyAiApp,
     tools: &mut ToolsConfig,
     web: &mut WebKeyState,
+    reader: &mut WebKeyState,
     new_root: &mut String,
     salt: &str,
 ) {
@@ -606,7 +622,7 @@ pub(crate) fn tools_editor(
                 ui.horizontal(|ui| {
                     ui.label(RichText::new(format!("✓ {provider} key stored")).small());
                     if ui.small_button("Delete").clicked() {
-                        app.delete_tool_key(&provider);
+                        app.delete_tool_key(&tool_account(&provider));
                     }
                 });
             }
@@ -631,7 +647,7 @@ pub(crate) fn tools_editor(
                     )
                     .clicked()
                 {
-                    app.save_tool_key(&provider, web.input.clone());
+                    app.save_tool_key(&tool_account(&provider), web.input.clone());
                 }
             });
             if let Some(err) = &web.error {
@@ -664,6 +680,25 @@ pub(crate) fn tools_editor(
     ui.checkbox(&mut tools.web_fetch.enabled, "Web fetch (read full pages)");
     if tools.web_fetch.enabled {
         ui.horizontal(|ui| {
+            ui.label("Renderer");
+            let label = match tools.web_fetch.renderer.as_str() {
+                "static" => "Static only (no JS rendering)",
+                "reader" => "Reader (always render JS)",
+                _ => "Auto (static → reader for JS pages)",
+            };
+            egui::ComboBox::from_id_salt(format!("{salt}-web-renderer"))
+                .selected_text(label)
+                .show_ui(ui, |ui| {
+                    for (id, label) in [
+                        ("auto", "Auto (static → reader for JS pages)"),
+                        ("static", "Static only (no JS rendering)"),
+                        ("reader", "Reader (always render JS)"),
+                    ] {
+                        ui.selectable_value(&mut tools.web_fetch.renderer, id.to_string(), label);
+                    }
+                });
+        });
+        ui.horizontal(|ui| {
             ui.label("Max chars");
             ui.add(egui::DragValue::new(&mut tools.web_fetch.max_chars).range(500..=100_000));
             ui.label("Max bytes");
@@ -679,9 +714,63 @@ pub(crate) fn tools_editor(
                     .suffix(" s"),
             );
         });
+        if tools.web_fetch.renderer != "static" {
+            ui.horizontal(|ui| {
+                ui.label("Reader URL");
+                ui.add(
+                    egui::TextEdit::singleline(&mut tools.web_fetch.reader_url)
+                        .desired_width(f32::INFINITY)
+                        .hint_text("https://r.jina.ai/"),
+                );
+            });
+            if reader.saved || reader.present {
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("✓ reader key stored").small());
+                    if ui.small_button("Delete").clicked() {
+                        app.delete_tool_key(READER_KEY_ACCOUNT);
+                    }
+                });
+            }
+            ui.horizontal(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut reader.input)
+                        .password(!reader.show)
+                        .desired_width(260.0)
+                        .hint_text("reader API key (optional)"),
+                );
+                if ui
+                    .small_button(if reader.show { "Hide" } else { "Show" })
+                    .clicked()
+                {
+                    reader.show = !reader.show;
+                }
+                let busy = app.state.pending_save.is_some();
+                if ui
+                    .add_enabled(
+                        !busy && !reader.input.trim().is_empty(),
+                        egui::Button::new("Save key").small(),
+                    )
+                    .clicked()
+                {
+                    app.save_tool_key(READER_KEY_ACCOUNT, reader.input.clone());
+                }
+            });
+            if let Some(err) = &reader.error {
+                ui.label(RichText::new(err).small().color(theme.danger()));
+            }
+            ui.label(
+                RichText::new(
+                    "Optional — the reader works keyless (rate-limited). A key is stored in the OS \
+                     keyring (tool:web_fetch:reader), never in the config.",
+                )
+                .small()
+                .color(theme.muted()),
+            );
+        }
         ui.label(
             RichText::new(
-                "Reads the page text behind search results. Public http/https sites only — \
+                "Reads the page text behind search results, rendering JavaScript pages (SPAs) via \
+                 the reader when the static HTML is an empty shell. Public http/https sites only — \
                  localhost and private-network addresses are always blocked.",
             )
             .small()

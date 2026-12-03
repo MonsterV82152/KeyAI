@@ -39,6 +39,7 @@ use eframe::egui::{self, ViewportCommand};
 use crate::agent::AgentEvent;
 use crate::config::Config;
 use crate::secret::{provider_account, KeyringStore, SecretStore};
+use crate::tools::web_fetch::READER_KEY_ACCOUNT;
 
 use settings::{SettingsState, Tab};
 use setup::{PendingSave, SaveFlow};
@@ -473,7 +474,8 @@ impl KeyAiApp {
         }
     }
 
-    /// Probe the keyring for the current draft's web-search key.
+    /// Probe the keyring for the current draft's web-search key and the
+    /// web_fetch reader key (both live under `tool:…` accounts).
     pub fn probe_tool_key(&mut self) {
         let provider = match self.state.view {
             View::Onboarding => self.state.onboarding.tools.web_search.provider.clone(),
@@ -483,6 +485,9 @@ impl KeyAiApp {
         if let Some(tx) = &self.worker_tx {
             let _ = tx.send(WorkerRequest::ProbeKey {
                 account: tool_account(&provider),
+            });
+            let _ = tx.send(WorkerRequest::ProbeKey {
+                account: READER_KEY_ACCOUNT.to_string(),
             });
         }
     }
@@ -503,15 +508,32 @@ impl KeyAiApp {
         }
     }
 
-    /// Save a web-search key to the keyring (standalone; no config write).
-    pub fn save_tool_key(&mut self, provider: &str, key: String) {
+    /// Save a tool key to the keyring by its full account (standalone; no
+    /// config write). Accounts: `tool:web_search:<provider>` or
+    /// [`READER_KEY_ACCOUNT`] (`tool:web_fetch:reader`).
+    pub fn save_tool_key(&mut self, account: &str, key: String) {
         if key.trim().is_empty() || self.state.pending_save.is_some() {
             return;
         }
-        let account = tool_account(provider);
+        let account = account.to_string();
+        let is_reader = account == READER_KEY_ACCOUNT;
         match self.state.view {
-            View::Onboarding => self.state.onboarding.web.error = None,
-            View::Settings => self.state.settings.web.error = None,
+            View::Onboarding => {
+                let ob = &mut self.state.onboarding;
+                if is_reader {
+                    ob.reader.error = None;
+                } else {
+                    ob.web.error = None;
+                }
+            }
+            View::Settings => {
+                let st = &mut self.state.settings;
+                if is_reader {
+                    st.reader.error = None;
+                } else {
+                    st.web.error = None;
+                }
+            }
             _ => {}
         }
         self.state.pending_save = Some(PendingSave {
@@ -521,10 +543,10 @@ impl KeyAiApp {
         self.send_key_save(account, key);
     }
 
-    pub fn delete_tool_key(&mut self, provider: &str) {
+    pub fn delete_tool_key(&mut self, account: &str) {
         if let Some(tx) = &self.worker_tx {
             let _ = tx.send(WorkerRequest::DeleteKey {
-                account: tool_account(provider),
+                account: account.to_string(),
             });
         }
     }
@@ -807,16 +829,27 @@ impl KeyAiApp {
             Ok(()) => match pending.flow {
                 SaveFlow::ToolKeyOnly => {
                     self.state.pending_save = None;
+                    let is_reader = pending.account == READER_KEY_ACCOUNT;
                     match self.state.view {
                         View::Onboarding => {
-                            let web = &mut self.state.onboarding.web;
-                            web.saved = true;
-                            web.error = None;
+                            let ob = &mut self.state.onboarding;
+                            let state = if is_reader {
+                                &mut ob.reader
+                            } else {
+                                &mut ob.web
+                            };
+                            state.saved = true;
+                            state.error = None;
                         }
                         View::Settings => {
-                            let web = &mut self.state.settings.web;
-                            web.saved = true;
-                            web.error = None;
+                            let st = &mut self.state.settings;
+                            let state = if is_reader {
+                                &mut st.reader
+                            } else {
+                                &mut st.web
+                            };
+                            state.saved = true;
+                            state.error = None;
                         }
                         _ => {}
                     }
@@ -843,11 +876,28 @@ impl KeyAiApp {
             Err(msg) => {
                 self.state.pending_save = None;
                 match pending.flow {
-                    SaveFlow::ToolKeyOnly => match self.state.view {
-                        View::Onboarding => self.state.onboarding.web.error = Some(msg),
-                        View::Settings => self.state.settings.web.error = Some(msg),
-                        _ => {}
-                    },
+                    SaveFlow::ToolKeyOnly => {
+                        let is_reader = pending.account == READER_KEY_ACCOUNT;
+                        match self.state.view {
+                            View::Onboarding => {
+                                let ob = &mut self.state.onboarding;
+                                if is_reader {
+                                    ob.reader.error = Some(msg);
+                                } else {
+                                    ob.web.error = Some(msg);
+                                }
+                            }
+                            View::Settings => {
+                                let st = &mut self.state.settings;
+                                if is_reader {
+                                    st.reader.error = Some(msg);
+                                } else {
+                                    st.web.error = Some(msg);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     SaveFlow::OnboardingFinish => {
                         self.state.onboarding.saving = false;
                         self.state.onboarding.keyring_error = Some(msg);
@@ -1073,6 +1123,9 @@ impl KeyAiApp {
                             if account == provider_account(&ob.provider_id) {
                                 ob.key_saved = false;
                                 ob.key_source = None;
+                            } else if account == READER_KEY_ACCOUNT {
+                                ob.reader.saved = false;
+                                ob.reader.present = false;
                             } else if account == tool_account(&ob.tools.web_search.provider) {
                                 ob.web.saved = false;
                                 ob.web.present = false;
@@ -1083,6 +1136,9 @@ impl KeyAiApp {
                             if account == provider_account(&st.selected) {
                                 st.key_saved = false;
                                 st.key_source = None;
+                            } else if account == READER_KEY_ACCOUNT {
+                                st.reader.saved = false;
+                                st.reader.present = false;
                             } else if account == tool_account(&st.draft.tools.web_search.provider) {
                                 st.web.saved = false;
                                 st.web.present = false;
@@ -1097,7 +1153,12 @@ impl KeyAiApp {
             WorkerEvent::KeyProbed { account, present } => match self.state.view {
                 View::Onboarding => {
                     let ob = &mut self.state.onboarding;
-                    if account == tool_account(&ob.tools.web_search.provider) {
+                    if account == READER_KEY_ACCOUNT {
+                        match present {
+                            Ok(p) => ob.reader.present = p,
+                            Err(e) => ob.reader.error = Some(e),
+                        }
+                    } else if account == tool_account(&ob.tools.web_search.provider) {
                         match present {
                             Ok(p) => ob.web.present = p,
                             Err(e) => ob.web.error = Some(e),
@@ -1106,7 +1167,12 @@ impl KeyAiApp {
                 }
                 View::Settings => {
                     let st = &mut self.state.settings;
-                    if account == tool_account(&st.draft.tools.web_search.provider) {
+                    if account == READER_KEY_ACCOUNT {
+                        match present {
+                            Ok(p) => st.reader.present = p,
+                            Err(e) => st.reader.error = Some(e),
+                        }
+                    } else if account == tool_account(&st.draft.tools.web_search.provider) {
                         match present {
                             Ok(p) => st.web.present = p,
                             Err(e) => st.web.error = Some(e),
@@ -1334,6 +1400,6 @@ fn db_path_for(config: &Config) -> Option<PathBuf> {
 }
 
 /// Keyring account for a web-search adapter key.
-fn tool_account(provider: &str) -> String {
+pub(crate) fn tool_account(provider: &str) -> String {
     format!("tool:web_search:{provider}")
 }

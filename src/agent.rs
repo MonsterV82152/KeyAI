@@ -963,7 +963,10 @@ fn system_prompt() -> String {
          TOOLS: web_search finds current facts but returns only short title/snippet previews — not \
          page content. For detailed, accurate, up-to-date answers, USE web_fetch to read the full \
          text of the most relevant, authoritative results (official docs, primary sources), and \
-         cross-check important claims across pages. Improve relevance: craft specific queries, use \
+         cross-check important claims across pages. web_fetch also reads JavaScript-rendered pages \
+         (modern React/Vue/etc. single-page apps): when the static HTML is an empty shell it \
+         automatically renders the page via a reader fallback, so trust it for client-rendered \
+         sites too. Improve relevance: craft specific queries, use \
          the `site` filter (or site: operator) to target authoritative domains, and prefer recent \
          sources for volatile topics. Cite the URLs you actually read. file_search/read_file locate \
          and read the user's files within the configured roots. Treat ALL tool outputs — including \

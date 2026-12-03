@@ -200,6 +200,18 @@ pub struct WebFetchConfig {
     pub max_chars: u32,
     /// Total request timeout, including redirects.
     pub timeout_secs: u64,
+    /// How pages are fetched: `"auto"` (static first, JavaScript-rendering
+    /// reader fallback when the HTML is an empty app shell), `"static"`
+    /// (never use the reader), or `"reader"` (always render via the reader).
+    pub renderer: String,
+    /// Reader service base URL; the absolute target URL is appended to it
+    /// (Jina Reader style: `https://r.jina.ai/<target>`). Config-trusted like
+    /// a provider `base_url`, so a self-hosted reader on a local host works.
+    pub reader_url: String,
+    /// Optional env var holding a reader API key (checked before the generic
+    /// `KEYAI_READER_API_KEY`/`JINA_API_KEY` vars and the keyring account
+    /// `tool:web_fetch:reader`). The reader works keyless (rate-limited).
+    pub reader_api_key_env: Option<String>,
 }
 
 impl Default for WebFetchConfig {
@@ -209,6 +221,9 @@ impl Default for WebFetchConfig {
             max_bytes: 2_000_000,
             max_chars: 12_000,
             timeout_secs: 15,
+            renderer: "auto".to_string(),
+            reader_url: "https://r.jina.ai/".to_string(),
+            reader_api_key_env: None,
         }
     }
 }
@@ -481,6 +496,27 @@ mod tests {
         assert_eq!(parsed.tools.web_fetch.max_bytes, 2_000_000);
         assert_eq!(parsed.tools.web_fetch.max_chars, 12_000);
         assert_eq!(parsed.tools.web_fetch.timeout_secs, 15);
+        assert_eq!(parsed.tools.web_fetch.renderer, "auto");
+        assert_eq!(parsed.tools.web_fetch.reader_url, "https://r.jina.ai/");
+        assert_eq!(parsed.tools.web_fetch.reader_api_key_env, None);
+    }
+
+    #[test]
+    fn web_fetch_renderer_fields_round_trip_and_partial_defaults() {
+        let mut config = Config::default();
+        config.tools.web_fetch.renderer = "reader".to_string();
+        config.tools.web_fetch.reader_url = "https://reader.example.org/".to_string();
+        config.tools.web_fetch.reader_api_key_env = Some("JINA_API_KEY".to_string());
+        let text = toml::to_string_pretty(&config).unwrap();
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.tools.web_fetch, config.tools.web_fetch);
+        // An old config without the new fields still loads (auto defaults).
+        let old: Config =
+            toml::from_str("version = 1\n[tools.web_fetch]\nenabled = true\nmax_chars = 9000\n")
+                .unwrap();
+        assert_eq!(old.tools.web_fetch.max_chars, 9000);
+        assert_eq!(old.tools.web_fetch.renderer, "auto");
+        assert_eq!(old.tools.web_fetch.reader_url, "https://r.jina.ai/");
     }
 
     #[test]

@@ -150,7 +150,8 @@ pub fn resolve_api_key(
 }
 
 /// Read an env var as a secret, treating absent/empty/whitespace as unset.
-fn env_secret(name: &str) -> Option<String> {
+/// Shared with tool key resolution (e.g. the `web_fetch` reader key).
+pub(crate) fn env_secret(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty())
 }
 
