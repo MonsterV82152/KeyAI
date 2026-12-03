@@ -250,6 +250,26 @@ pub fn sse_text(deltas: &[&str]) -> String {
     body
 }
 
+/// Build an SSE body from content deltas plus a stream-end usage chunk
+/// (the qwen/DashScope shape: usage arrives on a final empty-choices chunk).
+pub fn sse_text_with_usage(deltas: &[&str], prompt_tokens: u64, total_tokens: u64) -> String {
+    let mut body = String::new();
+    for d in deltas {
+        body.push_str(&format!(
+            "data: {{\"choices\":[{{\"index\":0,\"delta\":{{\"content\":{}}},\"finish_reason\":null}}]}}\n\n",
+            serde_json::json!(d)
+        ));
+    }
+    body.push_str(
+        "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+    );
+    body.push_str(&format!(
+        "data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":{prompt_tokens},\"total_tokens\":{total_tokens}}}}}\n\n"
+    ));
+    body.push_str("data: [DONE]\n\n");
+    body
+}
+
 /// Build an SSE body that streams one tool call in argument fragments.
 pub fn sse_tool_call(id: &str, name: &str, arg_fragments: &[&str]) -> String {
     let mut body = String::new();

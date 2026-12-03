@@ -28,6 +28,7 @@ pub struct OpenAiProvider {
     model: String,
     temperature: f32,
     max_tokens: u32,
+    context_limit: u32,
     supports_tools: bool,
     client: reqwest::blocking::Client,
 }
@@ -40,6 +41,7 @@ impl std::fmt::Debug for OpenAiProvider {
             .field("model", &self.model)
             .field("temperature", &self.temperature)
             .field("max_tokens", &self.max_tokens)
+            .field("context_limit", &self.context_limit)
             .field("supports_tools", &self.supports_tools)
             .finish()
     }
@@ -59,6 +61,7 @@ impl OpenAiProvider {
             model: profile.model.clone(),
             temperature: profile.temperature,
             max_tokens: profile.max_tokens,
+            context_limit: profile.context_limit,
             supports_tools: profile.supports_tools,
             client,
         })
@@ -191,6 +194,11 @@ impl OpenAiProvider {
             parser.feed_line(&line, on_event);
         }
         // Diagnostics only: counts and the finish reason, never prompts/keys.
+        if let Some((prompt_tokens, total_tokens)) = parser.usage() {
+            log::debug!(
+                "provider usage: prompt_tokens={prompt_tokens}, total_tokens={total_tokens}"
+            );
+        }
         let (content_chars, reasoning_chars) = (parser.content_chars(), parser.reasoning_chars());
         if parser.finish_reason() == Some("length") {
             log::warn!(
@@ -222,6 +230,10 @@ impl ChatProvider for OpenAiProvider {
 
     fn max_tokens(&self) -> u32 {
         self.max_tokens
+    }
+
+    fn context_limit(&self) -> u32 {
+        self.context_limit
     }
 
     fn list_models(&self) -> Result<Vec<String>> {

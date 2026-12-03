@@ -257,6 +257,13 @@ mod tests {
     }
 
     #[test]
+    fn every_preset_defaults_to_1m_context() {
+        for p in PRESETS {
+            assert_eq!(profile_for(p.id).context_limit, 1_000_000, "{}", p.id);
+        }
+    }
+
+    #[test]
     fn unknown_preset_is_permissive() {
         assert!(preset("nope").is_none());
         assert!(!needs_key("nope"));

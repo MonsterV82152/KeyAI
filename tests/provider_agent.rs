@@ -8,7 +8,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
-use common::{sse_reasoning_length, sse_text, sse_tool_call, MockReply, MockServer};
+use common::{
+    sse_reasoning_length, sse_text, sse_text_with_usage, sse_tool_call, MockReply, MockServer,
+};
 use keyai::agent::{Agent, AgentEvent};
 use keyai::config::{Config, ProviderProfile};
 use keyai::provider::{build_provider, ChatMessage, ProviderEvent};
@@ -129,6 +131,86 @@ fn agent_runs_tool_loop_and_produces_final_text() {
         .iter()
         .any(|m| m["role"] == "assistant" && m["tool_calls"].is_array()));
     assert!(second["tools"].is_array(), "tools offered on both rounds");
+}
+
+#[test]
+fn provider_emits_usage_from_stream_end_chunk() {
+    let server = MockServer::start(vec![MockReply::sse(sse_text_with_usage(
+        &["ok"],
+        1234,
+        1300,
+    ))]);
+    let provider = build_provider(&profile(server.base_url()), Some("k")).unwrap();
+    let events = collect_events(provider.as_ref(), &[ChatMessage::user("hi")], &[]).unwrap();
+    assert_eq!(
+        events,
+        vec![
+            ProviderEvent::ContentDelta("ok".into()),
+            done_stop(),
+            ProviderEvent::Usage {
+                prompt_tokens: 1234,
+                total_tokens: 1300
+            },
+        ]
+    );
+    let _ = server.finish();
+}
+
+#[test]
+fn agent_sends_full_history_without_window_or_truncation() {
+    // 25 stored turns + a big tool payload: everything must reach the model.
+    let server = MockServer::start(vec![MockReply::sse(sse_text(&["ok"]))]);
+    let provider = build_provider(&profile(server.base_url()), Some("k")).unwrap();
+    let storage = Storage::open_in_memory().unwrap();
+    let session = storage.create_session("mock", "mock-model").unwrap();
+    for i in 0..25 {
+        let role = if i % 2 == 0 { "user" } else { "assistant" };
+        storage
+            .append_message(session, role, &format!("m{i}"), None, None, None)
+            .unwrap();
+    }
+    let calls = vec![keyai::provider::ToolCall {
+        id: "c1".into(),
+        name: "web_fetch".into(),
+        arguments: r#"{"url":"https://example.com"}"#.into(),
+    }];
+    storage
+        .append_message(
+            session,
+            "assistant",
+            "",
+            Some("tool_calls"),
+            Some(&serde_json::to_string(&calls).unwrap()),
+            None,
+        )
+        .unwrap();
+    let long = "x".repeat(20_000);
+    storage
+        .append_message(
+            session,
+            "tool",
+            "",
+            Some("web_fetch"),
+            Some("c1"),
+            Some(&long),
+        )
+        .unwrap();
+    let mut config = Config::default();
+    config.tools.web_search.enabled = false;
+    let agent = Agent::new(provider, config, storage, Arc::new(InMemoryStore::new())).unwrap();
+    agent.run_turn(session, "next", &mut |_| {}).unwrap();
+
+    let requests = server.finish();
+    assert_eq!(requests.len(), 1);
+    let messages = requests[0].json_body()["messages"]
+        .as_array()
+        .unwrap()
+        .clone();
+    // system + 25 plain + assistant-with-calls + tool + new prompt = 29.
+    assert_eq!(messages.len(), 29);
+    assert_eq!(messages[1]["content"], "m0");
+    let tool = messages.iter().find(|m| m["role"] == "tool").unwrap();
+    assert_eq!(tool["content"].as_str().unwrap().len(), 20_000);
 }
 
 #[test]

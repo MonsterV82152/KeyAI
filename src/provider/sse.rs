@@ -10,9 +10,12 @@
 //! - `finish_reason == "stop"` (or `"length"`) or `data: [DONE]` ->
 //!   [`ProviderEvent::Done`] carrying the terminating finish reason
 //!   (emitted at most once).
+//! - A chunk carrying `usage.prompt_tokens` (usually the stream-end usage
+//!   chunk, which may have empty `choices`) -> [`ProviderEvent::Usage`]
+//!   (emitted at most once).
 //! - An in-stream `{"error": ...}` object -> [`ProviderEvent::Error`].
 //!
-//! Unknown fields (`usage`, keep-alive comments, ...) are ignored.
+//! Unknown fields (keep-alive comments, ...) are ignored.
 //! `reasoning_content` (thinking deltas from reasoning models) never becomes
 //! assistant content, but its char count is tracked for diagnostics, as is
 //! the emitted content char count. Malformed JSON lines are skipped rather
@@ -38,6 +41,9 @@ pub struct SseParser {
     calls: BTreeMap<u64, ToolCallBuilder>,
     done_emitted: bool,
     calls_emitted: bool,
+    usage_emitted: bool,
+    /// Last reported (prompt_tokens, total_tokens), if any.
+    usage: Option<(u64, u64)>,
     /// Terminating finish reason seen so far (carried by `Done`).
     finish_reason: Option<String>,
     /// Chars of assistant content emitted (diagnostics only).
@@ -67,6 +73,12 @@ impl SseParser {
         self.reasoning_chars
     }
 
+    /// Reported token usage `(prompt_tokens, total_tokens)`, if the provider
+    /// sent a usage chunk.
+    pub fn usage(&self) -> Option<(u64, u64)> {
+        self.usage
+    }
+
     /// Process one raw SSE line. Events are delivered to `on_event` in order.
     pub fn feed_line(&mut self, line: &str, on_event: &mut dyn FnMut(ProviderEvent)) {
         let line = line.trim();
@@ -90,6 +102,24 @@ impl SseParser {
                 on_event(ProviderEvent::Error(error_text(err)));
             }
             return;
+        }
+        // Usage arrives on a stream-end chunk that may carry empty (or no)
+        // `choices`, so it must be handled before the choices early-return.
+        if let Some(usage) = chunk.get("usage").filter(|u| !u.is_null()) {
+            if let Some(prompt_tokens) = usage.get("prompt_tokens").and_then(Value::as_u64) {
+                if !self.usage_emitted {
+                    self.usage_emitted = true;
+                    let total_tokens = usage
+                        .get("total_tokens")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(prompt_tokens);
+                    self.usage = Some((prompt_tokens, total_tokens));
+                    on_event(ProviderEvent::Usage {
+                        prompt_tokens,
+                        total_tokens,
+                    });
+                }
+            }
         }
         let Some(choice) = chunk
             .get("choices")
@@ -393,6 +423,67 @@ mod tests {
                 done(Some("tool_calls")),
             ]
         );
+    }
+
+    #[test]
+    fn usage_chunk_emits_usage_once() {
+        // The qwen/DashScope shape: a final usage-only chunk with empty
+        // choices, followed by [DONE]. A repeated usage chunk must not
+        // double-emit.
+        let lines = [
+            chunk(serde_json::json!({"content": "hi"}), Value::Null),
+            chunk(serde_json::json!({}), serde_json::json!("stop")),
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":1234,\"total_tokens\":1300}}"
+                .to_string(),
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":9999,\"total_tokens\":9999}}"
+                .to_string(),
+            "data: [DONE]".to_string(),
+        ];
+        let refs: Vec<&str> = lines.iter().map(String::as_str).collect();
+        assert_eq!(
+            collect(&refs),
+            vec![
+                ProviderEvent::ContentDelta("hi".into()),
+                done(Some("stop")),
+                ProviderEvent::Usage {
+                    prompt_tokens: 1234,
+                    total_tokens: 1300
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn usage_on_finish_chunk_and_missing_total_falls_back() {
+        let mut finish: Value = serde_json::from_str(
+            chunk(serde_json::json!({}), serde_json::json!("stop"))
+                .strip_prefix("data: ")
+                .unwrap(),
+        )
+        .unwrap();
+        finish["usage"] = serde_json::json!({"prompt_tokens": 77});
+        let mut parser = SseParser::new();
+        let mut events = Vec::new();
+        parser.feed_line(&format!("data: {finish}"), &mut |e| events.push(e));
+        assert_eq!(
+            events,
+            vec![
+                ProviderEvent::Usage {
+                    prompt_tokens: 77,
+                    total_tokens: 77
+                },
+                done(Some("stop")),
+            ]
+        );
+        assert_eq!(parser.usage(), Some((77, 77)));
+        // Usage without prompt_tokens is ignored (nothing to measure).
+        let mut parser = SseParser::new();
+        let mut events = Vec::new();
+        parser.feed_line("data: {\"usage\":{\"total_tokens\":9}}", &mut |e| {
+            events.push(e)
+        });
+        assert!(events.is_empty());
+        assert_eq!(parser.usage(), None);
     }
 
     #[test]

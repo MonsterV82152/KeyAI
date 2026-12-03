@@ -85,6 +85,10 @@ pub struct ProviderProfile {
     pub model: String,
     pub temperature: f32,
     pub max_tokens: u32,
+    /// Total context window of the model, in tokens. KeyAI keeps the full
+    /// conversation and compacts it (see `app.autocompact`) instead of
+    /// trimming history, so this should match the model's real limit.
+    pub context_limit: u32,
     pub supports_tools: bool,
     /// Name of an env var holding the API key (checked first).
     pub api_key_env: Option<String>,
@@ -101,6 +105,7 @@ impl std::fmt::Debug for ProviderProfile {
             .field("model", &self.model)
             .field("temperature", &self.temperature)
             .field("max_tokens", &self.max_tokens)
+            .field("context_limit", &self.context_limit)
             .field("supports_tools", &self.supports_tools)
             .field("api_key_env", &self.api_key_env)
             .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
@@ -120,6 +125,9 @@ impl Default for ProviderProfile {
             // empty answer). 8192 leaves room for both. User-editable in
             // Settings; the agent bumps adaptively on length-truncation.
             max_tokens: 8192,
+            // Modern frontier models accept ~1M tokens; users should lower
+            // this to their model's real limit (Settings → Providers).
+            context_limit: 1_000_000,
             supports_tools: true,
             api_key_env: None,
             api_key: None,
@@ -305,6 +313,11 @@ impl Config {
             )));
         }
         for (id, profile) in &self.providers {
+            if profile.context_limit == 0 {
+                return Err(KeyAiError::Config(format!(
+                    "provider '{id}': context_limit must be greater than 0"
+                )));
+            }
             let (scheme, host) = split_scheme_host(&profile.base_url).ok_or_else(|| {
                 KeyAiError::Config(format!(
                     "provider '{id}': base_url must be an absolute http(s) URL, got '{}'",
@@ -495,6 +508,29 @@ mod tests {
             config.providers.get_mut("openrouter").unwrap().base_url = url.to_string();
             assert!(config.validate().is_err(), "should reject: {url}");
         }
+    }
+
+    #[test]
+    fn context_limit_defaults_to_1m_and_validates_positive() {
+        assert_eq!(ProviderProfile::default().context_limit, 1_000_000);
+        assert_eq!(ProviderProfile::openrouter().context_limit, 1_000_000);
+        let mut config = Config::default();
+        config
+            .providers
+            .get_mut("openrouter")
+            .unwrap()
+            .context_limit = 0;
+        assert!(config.validate().is_err());
+        config
+            .providers
+            .get_mut("openrouter")
+            .unwrap()
+            .context_limit = 4000;
+        config.validate().unwrap();
+        // Survives a TOML round trip.
+        let text = toml::to_string_pretty(&config).unwrap();
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.providers["openrouter"].context_limit, 4000);
     }
 
     #[test]

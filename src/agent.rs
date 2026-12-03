@@ -10,12 +10,19 @@
 //!   `tool_args` = originating tool-call id, `tool_result` = model payload.
 //! - final assistant turn: `role="assistant"`, content = answer text.
 //!
-//! Requests carry a system prompt plus at most the last 20 history messages;
-//! tool payloads are truncated to 4000 chars (16000 for `web_fetch`, whose
-//! job is reading full pages). History is sanitized so an
-//! assistant tool-call message is only sent when every call has a matching
-//! tool result (interrupted turns degrade to plain text instead of producing
-//! invalid requests).
+//! Requests carry a system prompt plus the FULL sanitized history — no
+//! message-count window and no request-time tool-payload truncation. Tool
+//! results reach the model exactly as stored (only UI traces are char-capped,
+//! see [`TOOL_TRACE_RESULT_CAP`]). Context size is managed by compaction
+//! (`/compact` and autocompact) instead of aggressive trimming. History is
+//! sanitized so an assistant tool-call message is only sent when every call
+//! has a matching tool result (interrupted turns degrade to plain text
+//! instead of producing invalid requests).
+//!
+//! Usage tracking: providers that report `usage.prompt_tokens` at stream end
+//! emit [`ProviderEvent::Usage`]; the agent records the latest prompt size
+//! per session. Before any usage is known (first turn), a char-based
+//! estimate (~chars/4 over the assembled request) stands in.
 //!
 //! Each provider round gets up to [`MAX_PROVIDER_ATTEMPTS`] attempts:
 //! provider/network errors and empty responses are retried with a short
@@ -27,7 +34,7 @@
 
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -50,14 +57,6 @@ const MAX_TOKENS_BUMP_CAP: u32 = 32_768;
 /// Char cap for tool results kept in UI traces ([`AgentEvent::ToolFinished`]).
 /// The model and storage still receive the full payload.
 pub const TOOL_TRACE_RESULT_CAP: usize = 20_000;
-/// History messages sent to the provider (excluding the system prompt).
-const HISTORY_WINDOW: usize = 20;
-/// Char cap for tool payloads embedded in requests.
-const TOOL_RESULT_CHAR_CAP: usize = 4000;
-/// Larger request-window cap for `web_fetch` results: the tool exists to
-/// read full pages (default 12000 chars of text + JSON overhead), so the
-/// generic 4000-char cap would defeat it. Other tools keep the old cap.
-const WEB_FETCH_RESULT_CHAR_CAP: usize = 16_000;
 
 /// Incremental events for the UI / CLI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,6 +101,10 @@ pub struct Agent {
     secrets: Arc<dyn SecretStore + Send + Sync>,
     cancel: Arc<AtomicBool>,
     http: reqwest::blocking::Client,
+    /// Latest provider-reported prompt size `(session_id, prompt_tokens)`.
+    /// Interior mutability: turn methods take `&self` (the worker owns the
+    /// agent behind `&Agent`). Stale sessions never match the lookup.
+    last_usage: Mutex<Option<(i64, u64)>>,
 }
 
 impl Agent {
@@ -122,6 +125,7 @@ impl Agent {
             secrets,
             cancel: ctx.cancel,
             http: ctx.http,
+            last_usage: Mutex::new(None),
         })
     }
 
@@ -309,6 +313,10 @@ impl Agent {
                     ProviderEvent::Done {
                         finish_reason: reason,
                     } => finish_reason = reason,
+                    ProviderEvent::Usage { prompt_tokens, .. } => {
+                        *self.last_usage.lock().unwrap_or_else(|e| e.into_inner()) =
+                            Some((session_id, prompt_tokens));
+                    }
                     ProviderEvent::Error(msg) => stream_error = Some(msg),
                 },
             );
@@ -569,42 +577,42 @@ fn row_to_message(row: &MessageRow) -> Option<ChatMessage> {
     }
 }
 
-/// Assemble the provider request: system prompt + trimmed, sanitized,
-/// truncated history.
+/// Assemble the provider request: system prompt + the full sanitized
+/// history. Tool payloads are retained verbatim; context growth is handled
+/// by compaction, not by trimming here.
 fn build_request(history: &[ChatMessage]) -> Vec<ChatMessage> {
-    let start = history.len().saturating_sub(HISTORY_WINDOW);
-    let mut recent = history[start..].to_vec();
-    // A window may begin mid tool-exchange; orphan tool rows are invalid.
+    let mut recent = history.to_vec();
+    // Defensive: a history slice may begin mid tool-exchange; orphan tool
+    // rows are invalid requests.
     while recent.first().is_some_and(|m| m.role == "tool") {
         recent.remove(0);
     }
-    let mut recent = sanitize_history(recent);
-    // Call ids produced by web_fetch get the larger page-content window.
-    let fetch_calls: HashSet<String> = recent
-        .iter()
-        .filter_map(|m| m.tool_calls.as_deref())
-        .flatten()
-        .filter(|c| c.name == "web_fetch")
-        .map(|c| c.id.clone())
-        .collect();
-    for msg in &mut recent {
-        if msg.role == "tool" {
-            let cap = if msg
-                .tool_call_id
-                .as_deref()
-                .is_some_and(|id| fetch_calls.contains(id))
-            {
-                WEB_FETCH_RESULT_CHAR_CAP
-            } else {
-                TOOL_RESULT_CHAR_CAP
-            };
-            msg.content = truncate_chars(&msg.content, cap);
-        }
-    }
+    let recent = sanitize_history(recent);
     let mut out = Vec::with_capacity(recent.len() + 1);
     out.push(ChatMessage::system(system_prompt()));
     out.extend(recent);
     out
+}
+
+/// Rough token estimate for an assembled request: ~4 chars per token plus a
+/// small per-message framing overhead. Used before the provider has reported
+/// real usage (first turn) and to size compaction keep-tails. Deliberately
+/// cheap and deterministic; real `usage.prompt_tokens` supersedes it.
+pub fn estimate_tokens(messages: &[ChatMessage]) -> u64 {
+    let mut chars: u64 = 0;
+    for m in messages {
+        // +4 approximates role/framing tokens per message.
+        chars += m.content.chars().count() as u64 + 4;
+        if let Some(calls) = &m.tool_calls {
+            for c in calls {
+                chars += (c.id.len() + c.name.len() + c.arguments.len()) as u64;
+            }
+        }
+        if let Some(id) = &m.tool_call_id {
+            chars += id.len() as u64;
+        }
+    }
+    chars / 4
 }
 
 /// Drop orphan tool messages and downgrade assistant tool-call messages whose
@@ -673,6 +681,7 @@ mod tests {
         fail_first: usize,
         calls_made: Mutex<usize>,
         base_max_tokens: u32,
+        context_limit: u32,
     }
 
     impl FakeProvider {
@@ -688,6 +697,7 @@ mod tests {
                 fail_first: 0,
                 calls_made: Mutex::new(0),
                 base_max_tokens: 8192,
+                context_limit: 1_000_000,
             }
         }
     }
@@ -723,6 +733,10 @@ mod tests {
 
         fn max_tokens(&self) -> u32 {
             self.base_max_tokens
+        }
+
+        fn context_limit(&self) -> u32 {
+            self.context_limit
         }
 
         fn list_models(&self) -> Result<Vec<String>> {
@@ -1380,7 +1394,7 @@ mod tests {
     }
 
     #[test]
-    fn history_window_caps_at_20_plus_system() {
+    fn full_history_is_retained_no_window_cap() {
         let h = harness(vec![vec![delta("ok"), done()]], Config::default());
         for i in 0..30 {
             let role = if i % 2 == 0 { "user" } else { "assistant" };
@@ -1392,13 +1406,15 @@ mod tests {
         let (result, _) = events_of(&h, "final prompt");
         assert_eq!(result.unwrap(), "ok");
         let reqs = h.requests.lock().unwrap();
-        assert_eq!(reqs[0].len(), 21);
+        // System prompt + all 30 stored messages + the new prompt.
+        assert_eq!(reqs[0].len(), 32);
         assert_eq!(reqs[0][0].role, "system");
+        assert_eq!(reqs[0][1].content, "m0");
         assert_eq!(reqs[0].last().unwrap().content, "final prompt");
     }
 
     #[test]
-    fn tool_results_truncated_to_4000_chars() {
+    fn tool_results_are_kept_in_full_for_the_model() {
         let h = harness(vec![vec![delta("ok"), done()]], Config::default());
         let calls = vec![call("c1", "read_file", "{}")];
         h.agent
@@ -1428,12 +1444,11 @@ mod tests {
         assert_eq!(result.unwrap(), "ok");
         let reqs = h.requests.lock().unwrap();
         let tool_msg = reqs[0].iter().find(|m| m.role == "tool").unwrap();
-        assert_eq!(tool_msg.content.chars().count(), TOOL_RESULT_CHAR_CAP + 1);
-        assert!(tool_msg.content.ends_with('…'));
+        assert_eq!(tool_msg.content, long, "no request-time truncation");
     }
 
     #[test]
-    fn web_fetch_results_get_a_larger_request_window() {
+    fn web_fetch_results_are_kept_in_full_for_the_model() {
         let h = harness(vec![vec![delta("ok"), done()]], Config::default());
         let calls = vec![
             call("c1", "web_fetch", r#"{"url":"https://example.com"}"#),
@@ -1460,20 +1475,65 @@ mod tests {
         let (result, _) = events_of(&h, "next");
         assert_eq!(result.unwrap(), "ok");
         let reqs = h.requests.lock().unwrap();
-        let fetch_msg = reqs[0]
-            .iter()
-            .find(|m| m.tool_call_id.as_deref() == Some("c1"))
-            .unwrap();
-        assert_eq!(
-            fetch_msg.content.chars().count(),
-            WEB_FETCH_RESULT_CHAR_CAP + 1
+        for id in ["c1", "c2"] {
+            let msg = reqs[0]
+                .iter()
+                .find(|m| m.tool_call_id.as_deref() == Some(id))
+                .unwrap();
+            assert_eq!(msg.content, long, "full page text reaches the model");
+        }
+    }
+
+    #[test]
+    fn usage_event_records_prompt_tokens_for_the_session() {
+        let h = harness(
+            vec![vec![
+                delta("ok"),
+                done(),
+                ProviderEvent::Usage {
+                    prompt_tokens: 1234,
+                    total_tokens: 1300,
+                },
+            ]],
+            Config::default(),
         );
-        // Other tools keep the original 4000-char window.
-        let read_msg = reqs[0]
-            .iter()
-            .find(|m| m.tool_call_id.as_deref() == Some("c2"))
-            .unwrap();
-        assert_eq!(read_msg.content.chars().count(), TOOL_RESULT_CHAR_CAP + 1);
+        assert_eq!(
+            h.agent
+                .last_usage
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+            None
+        );
+        let (result, _) = events_of(&h, "hi");
+        assert_eq!(result.unwrap(), "ok");
+        assert_eq!(
+            *h.agent.last_usage.lock().unwrap_or_else(|e| e.into_inner()),
+            Some((h.session, 1234))
+        );
+        // A different session must not inherit the recorded usage.
+        let other = h.agent.storage().create_session("fake", "m").unwrap();
+        let recorded = *h.agent.last_usage.lock().unwrap_or_else(|e| e.into_inner());
+        assert_ne!(recorded.map(|(sid, _)| sid), Some(other));
+    }
+
+    #[test]
+    fn token_estimate_is_chars_over_four_with_framing() {
+        assert_eq!(estimate_tokens(&[]), 0);
+        // 400 content chars + 4 framing = 404 / 4 = 101.
+        let msgs = [ChatMessage::user("x".repeat(400))];
+        assert_eq!(estimate_tokens(&msgs), 101);
+        // Tool calls and ids count too.
+        let msgs = [
+            ChatMessage::assistant_with_calls("", vec![call("c1", "read_file", "{}")]),
+            ChatMessage::tool_result("c1", "y".repeat(40)),
+        ];
+        // msg1: 0 content + 4 + id(2)+name(9)+args(2) = 17
+        // msg2: 40 content + 4 + id(2) = 46  -> 63/4 = 15
+        assert_eq!(estimate_tokens(&msgs), 15);
+        // Multibyte content counts chars, not bytes.
+        let msgs = [ChatMessage::user("é".repeat(80))];
+        assert_eq!(estimate_tokens(&msgs), 21);
     }
 
     #[test]

@@ -132,6 +132,13 @@ pub enum ProviderEvent {
     /// ended without one (bare `data: [DONE]` or EOF). "length" with no
     /// content means a reasoning model ate the whole token budget thinking.
     Done { finish_reason: Option<String> },
+    /// Token usage reported by the provider (usually a stream-end chunk).
+    /// `prompt_tokens` is the size of the request context — the agent uses
+    /// it to decide when to autocompact. Emitted at most once per stream.
+    Usage {
+        prompt_tokens: u64,
+        total_tokens: u64,
+    },
     /// The provider reported an error inside the stream.
     Error(String),
 }
@@ -160,6 +167,10 @@ pub trait ChatProvider: Send {
     /// The completion budget (`max_tokens`) configured in the profile. The
     /// agent doubles from this base when a round is length-truncated.
     fn max_tokens(&self) -> u32;
+
+    /// The model's total context window (`context_limit`) in tokens. The
+    /// agent compares prompt usage against it to trigger compaction.
+    fn context_limit(&self) -> u32;
 
     /// List model ids advertised by the provider (`GET /models`).
     fn list_models(&self) -> Result<Vec<String>>;

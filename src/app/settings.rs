@@ -420,6 +420,19 @@ fn providers_tab(
         ui.add(egui::DragValue::new(&mut profile.max_tokens).range(1..=128_000));
         ui.checkbox(&mut profile.supports_tools, "Supports tools");
     });
+    ui.horizontal(|ui| {
+        ui.label("Context limit");
+        ui.add(
+            egui::DragValue::new(&mut profile.context_limit)
+                .range(1_000..=4_000_000)
+                .speed(1000),
+        );
+        ui.label(
+            RichText::new("model's total context window (tokens) — match your model")
+                .small()
+                .color(theme.muted()),
+        );
+    });
     ui.add_space(4.0);
 
     // Env var override.
