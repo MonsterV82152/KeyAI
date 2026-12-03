@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <!-- KeyAI mark: rounded tile + key + spark. The colored tile keeps the
+       white glyph legible on both dark and light desktop backgrounds. -->
+  <defs>
+    <linearGradient id="keyai-bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#6366f1"/>
+      <stop offset="1" stop-color="#8b5cf6"/>
+    </linearGradient>
+  </defs>
+  <rect x="8" y="8" width="112" height="112" rx="26" fill="url(#keyai-bg)"/>
+  <!-- Key: circular bow, diagonal shaft, two teeth. -->
+  <g fill="none" stroke="#ffffff" stroke-width="9" stroke-linecap="round" stroke-linejoin="round">
+    <circle cx="45" cy="53" r="14"/>
+    <path d="M55 63 L87 95"/>
+    <path d="M71 79 L79 71"/>
+    <path d="M87 95 L95 87"/>
+  </g>
+  <!-- Spark: four-point star. -->
+  <path d="M92 22 L95 33 L106 36 L95 39 L92 50 L89 39 L78 36 L89 33 Z" fill="#fcd34d"/>
+</svg>

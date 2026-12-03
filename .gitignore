@@ -1,0 +1,10 @@
+/target
+/dist
+*.db
+*.db-wal
+*.db-shm
+
+# Local config overrides may contain the insecure plaintext api_key fallback.
+config.toml
+*.local.toml
+.env

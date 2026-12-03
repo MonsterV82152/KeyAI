@@ -1,0 +1,175 @@
+# Configuration reference
+
+KeyAI reads a single TOML file. A missing file yields the built-in defaults
+(OpenRouter preset, no key), so first run works with zero setup; the
+onboarding wizard writes the file for you. Saves are atomic and the file is
+restricted to mode `0600` on Unix (it may contain the opt-in plaintext key
+fallback).
+
+## Paths
+
+| What | Default path | Override |
+| --- | --- | --- |
+| Config | `~/.config/keyai/config.toml` | `XDG_CONFIG_HOME`, or `keyai --config PATH` |
+| Session database | `~/.local/share/keyai/keyai.db` | `XDG_DATA_HOME` |
+| Log | `~/.local/state/keyai/keyai.log` | `XDG_STATE_HOME` |
+| Instance socket | `$XDG_RUNTIME_DIR/keyai.sock` | fallback `/tmp/keyai-<uid>.sock` |
+
+`--config PATH` changes where the app loads **and saves** the config; the
+database/log/socket still follow the XDG data/state dirs.
+
+## Full reference
+
+Every field is optional in the file — omitted fields fall back to the
+defaults shown. Unknown fields are ignored.
+
+```toml
+version = 1                    # schema version; must be 1
+active_provider = "openrouter" # id used for new sessions; must exist below
+
+[app]
+warm_minutes = 10              # hidden minutes before the process persists & quits
+                               # (0 = quit as soon as hidden; a running stream
+                               # always keeps the process alive until it finishes)
+session_retention_days = 30    # days to keep sessions; 0 = in-memory only
+theme = "dark"                 # "dark" | "light"
+native_decorations = false     # true = OS title bar instead of the borderless popup
+backend = "x11"                # "x11" | "wayland" — see note below
+window_width = 760.0           # pixels
+window_height = 520.0          # pixels
+
+[providers.openrouter]         # one table per provider; the key is its id
+preset = "openrouter"          # preset id (see docs/PROVIDERS.md)
+base_url = "https://openrouter.ai/api/v1"
+model = "anthropic/claude-haiku-5.5"
+temperature = 0.2              # 0.0–2.0 in the UI
+max_tokens = 8192              # per response (reasoning models need headroom)
+supports_tools = true          # false = never send tool schemas
+api_key_env = "OPENROUTER_API_KEY"  # env var checked first (optional)
+# api_key = "sk-..."           # insecure plaintext fallback; omit unless you
+                               # explicitly opted in (file mode is 0600)
+
+[tools.web_search]
+enabled = true
+provider = "auto"              # auto | bing | duckduckgo | mojeek | brave | tavily | searxng
+max_results = 5                # cap per query (model may request fewer)
+# base_url = "https://searx.example.org"  # only for self-hosted searxng
+
+[tools.web_fetch]
+enabled = true
+max_bytes = 2000000            # ~2 MB download cap per fetch
+max_chars = 12000              # default cap on returned page text (model may override per call)
+timeout_secs = 15              # total request timeout, including redirects
+
+[tools.file_search]
+enabled = true
+roots = ["~/Workspace", "~/projects", "~/Documents"]  # ~ expands; missing roots skipped
+max_results = 12
+max_file_bytes = 1048576       # 1 MiB; larger files are skipped
+respect_gitignore = true       # also honors global gitignore & .git/info/exclude
+
+[tools.read_file]
+enabled = true
+max_bytes = 262144             # 256 KiB cap per read
+```
+
+### `[app]` details
+
+- **`warm_minutes`** — the warm-hide window. Hiding keeps the process,
+  session, and transcript in memory; showing resumes them. Once hidden for
+  this many minutes with no stream in flight, KeyAI persists and quits.
+  Applies immediately when changed in Settings.
+- **`session_retention_days`** — sessions whose `last_active_at` is older
+  than this many days are deleted by `keyai --purge` (and can be deleted
+  manually in the History view). **`0` means no persistence at all:** the
+  app uses a private in-memory SQLite database, nothing touches disk, and
+  `--purge` reports there is nothing to purge.
+- **`theme`** — applies immediately.
+- **`backend`** — `x11` (default) removes `WAYLAND_DISPLAY`/`WAYLAND_SOCKET`
+  before creating the window, so on Wayland sessions KeyAI runs through
+  **XWayland**. This is required for hide/show: winit 0.30 ignores
+  `Visible(false/true)` on native Wayland. Choosing `wayland` keeps the
+  native backend, but the popup then cannot be hidden — the hotkey toggle
+  degrades to show-only. Backend, decorations, and window size apply on
+  next launch.
+
+### `[providers.<id>]` details
+
+- The table key is the provider **id** used by `active_provider`,
+  `--provider`, and the keyring account `provider:<id>`. Adding a second
+  OpenRouter entry in the UI creates e.g. `openrouter-2`.
+- `base_url` must be an absolute http(s) URL. Plain `http` is allowed only
+  for loopback or private-LAN hosts (see [PROVIDERS.md](PROVIDERS.md)).
+- Key resolution order: `api_key_env` → `KEYAI_<ID>_API_KEY` →
+  `KEYAI_API_KEY` (active provider only) → keyring → `api_key`.
+- `preset` is informational after creation (it drives UI defaults); unknown
+  presets behave like `custom`.
+
+### `[tools.*]` details
+
+- Disabling a tool removes it from the model's tool schemas entirely.
+- `file_search.roots` is also the allowlist for `read_file`: both tools
+  refuse paths outside the (canonicalized) roots and refuse sensitive
+  names (`.ssh`, `.gnupg`, `.aws`, `.git`, `node_modules`, `.env*`, `*.pem`,
+  `*.key`, `id_rsa*`, `*secret*`, `credentials*`, …). See
+  [PRIVACY.md](PRIVACY.md).
+- Brave/Tavily search keys are **not** stored in the config; they live in
+  the keyring under `tool:web_search:<provider>` (Settings → Tools).
+- **`web_search.provider`** selects the search backend:
+  - `auto` (default) — keyless fallback chain **Bing → DuckDuckGo → Mojeek**;
+    returns the first engine that yields results and only errors if all fail.
+  - `bing`, `duckduckgo`, `mojeek` — individual keyless HTML engines.
+  - `brave`, `tavily` — keyed JSON APIs (recommended for heavy use).
+  - `searxng` — your self-hosted instance (needs `base_url`).
+  - Keyless engines are bot-challenge-prone on some networks (DuckDuckGo Lite
+    returns HTTP 202, Mojeek captchas); Bing is the most reliable keyless
+    option, which is why `auto` tries it first. For frequent/heavy search,
+    configure a keyed `brave` or `tavily` provider. See
+    [PROVIDERS.md](PROVIDERS.md#web-search-providers).
+  - `web_search` accepts an optional `site` argument (a bare domain like
+    `rust-lang.org`) that appends `site:<domain>` to the query on any engine;
+    the model can also put `site:` and recency words in the query itself.
+- **`web_fetch`** reads the full readable text of a page (the follow-up to
+  `web_search`'s short snippets). Only `text/html`, `application/xhtml+xml`,
+  and `text/plain` are fetched — PDFs/images/etc. return an "unsupported
+  content type" tool error. Every URL and every redirect target passes an
+  SSRF guard: http/https only, and localhost, loopback (`127.0.0.0/8`, `::1`),
+  private (`10/8`, `172.16/12`, `192.168/16`), link-local (`169.254/16`,
+  `fe80::/10`), and unique-local (`fc00::/7`) targets are rejected — both as
+  literal hosts and as IPs a hostname resolves to. There is no allowlist
+  override; the guard is not configurable.
+  - `max_bytes` caps the download (overflow is cut and flagged
+    `truncated: true`); `max_chars` is the default text cap (the model can
+    pass its own `max_chars` per call); overflow appends `…[truncated]`.
+  - `timeout_secs` bounds the whole request including redirects (max 5 hops).
+
+## Example: local Ollama as the active provider
+
+```toml
+version = 1
+active_provider = "ollama"
+
+[app]
+session_retention_days = 7
+
+[providers.ollama]
+preset = "ollama"
+base_url = "http://localhost:11434/v1"
+model = "llama3.2"
+supports_tools = false   # many local models don't support tool calling
+
+[tools.web_search]
+enabled = true
+provider = "auto"
+```
+
+## Validation
+
+`keyai` validates the config at startup and before every save:
+
+- `version` must be `1`;
+- `active_provider` must name an existing `[providers.<id>]`;
+- every `base_url` must pass the URL policy above.
+
+Errors name the file/provider and exit non-zero (GUI: shown in the settings
+error banner) rather than silently falling back.

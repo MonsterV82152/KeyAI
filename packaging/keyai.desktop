@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=KeyAI
+GenericName=AI Assistant
+Comment=Quick, temporary AI answers with your own provider
+Exec=keyai --show
+Icon=keyai
+Terminal=false
+Categories=Utility;Development;
+Keywords=AI;chat;assistant;popup;
+StartupNotify=true
+StartupWMClass=dev.keyai.KeyAI

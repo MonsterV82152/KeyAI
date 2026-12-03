@@ -1,0 +1,59 @@
+[package]
+name = "keyai"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "A popup AI chatbot for your desktop. Bring your own provider."
+
+[lib]
+name = "keyai"
+path = "src/lib.rs"
+
+[[bin]]
+name = "keyai"
+path = "src/main.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "1"
+rusqlite = { version = "0.43", features = ["bundled"] }
+dirs = "7"
+keyring = "4"
+thiserror = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
+clap = { version = "4", features = ["derive"] }
+log = { version = "0.4", features = ["std"] }
+# reqwest 0.13 renamed the `rustls-tls` feature to `rustls`.
+reqwest = { version = "0.13", default-features = false, features = ["blocking", "json", "rustls", "http2"] }
+ignore = "0.4"
+regex = "1"
+url = "2"
+# HTML parsing for web_fetch's readable-text extraction (html5ever tree +
+# CSS selectors). default-features off drops the `main`/getopts CLI helper;
+# only the library is used.
+scraper = { version = "0.29", default-features = false }
+# Bing's redirect hrefs carry the real target as a base64url `u=a1…` param.
+# 0.23 is already in the tree (reqwest/rustls); reuse it rather than add a
+# second base64 version. The Engine decode API matches 0.22.
+base64 = "0.23"
+# GUI (M4). eframe 0.38 splits App into logic()/ui(); glow renderer, X11 +
+# Wayland backends, clipboard and clickable links. default-features off keeps
+# the build lean (no wgpu/accesskit/persistence).
+eframe = { version = "0.38", default-features = false, features = ["glow", "wayland", "x11", "clipboard", "links", "default_fonts"] }
+egui = "0.38"
+# Markdown rendering for assistant answers (matches egui 0.38). No default
+# features: no image loading/fetching, no regex search, basic code styling.
+egui_commonmark = { version = "0.27", default-features = false }
+# Already in eframe's tree; used only to log the actual display backend.
+raw-window-handle = "0.6"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+strip = true
+codegen-units = 1
+panic = "abort"

@@ -1,0 +1,58 @@
+# Changelog
+
+All notable changes to KeyAI are documented here. The format follows
+[Keep a Changelog](https://keepachangelog.com/en/1.1.0/); versions follow
+[SemVer](https://semver.org/).
+
+## [0.1.0] - Unreleased
+
+Initial public release.
+
+### Added
+
+- **Popup GUI** (egui/eframe): borderless centered window, dark/light
+  themes, streaming Markdown answers, stop button, tool status lines.
+- **Warm hide/show**: hiding keeps the session alive; configurable warm
+  window (default 10 min) then persists and quits. X11/XWayland backend.
+- **Global hotkey**: `keyai --install-hotkey [BINDING]` /
+  `--remove-hotkey` manage a dedicated GNOME custom-shortcut slot
+  (default `Ctrl+Alt+Space`); other desktops get manual instructions.
+- **BYOP onboarding**: 4-step wizard (Welcome → Provider → Tools → Done),
+  13 provider presets (OpenRouter, OpenAI, Anthropic, Gemini, Groq,
+  DeepSeek, Mistral, Together, Alibaba Token Plan, Alibaba Coding Plan,
+  Ollama, LM Studio, custom), keyring storage with env-var and opt-in
+  config fallbacks, model fetching and connection testing.
+- **Streaming provider**: OpenAI-compatible chat completions over SSE with
+  cancellation, one network/5xx retry, tool-less retry on tool-related 400,
+  friendly auth errors, `GET /models` listing.
+- **Agent loop**: up to 6 tool rounds per turn, 20-message history window,
+  sanitized/truncated tool payloads, injection-aware system prompt.
+- **Tools** (read-only, configurable): `web_search` (keyless
+  Bing/DuckDuckGo/Mojeek chain; Brave/Tavily keyed; self-hosted SearXNG),
+  `web_fetch` (scrapes a page into readable main text via `scraper`;
+  SSRF-guarded: public http/https only, resolved-IP checks, redirect
+  re-validation, byte/char caps), `file_search` (gitignore-aware
+  literal/regex grep), `read_file` (line-numbered, ranges, byte caps);
+  root allowlist + sensitive-path denial, symlink/traversal-safe.
+- **Search relevance**: fuller Bing snippets (complete caption text,
+  ~400-char cap), optional `site` domain filter on `web_search`, and a
+  system prompt that directs the model to read authoritative pages with
+  `web_fetch` and cite the URLs it actually read.
+- **Session history**: local SQLite (WAL), 30-day retention with
+  `keyai --purge`, browse/resume/delete/clear-all in the app, in-memory
+  mode with retention 0.
+- **Settings**: Providers / Tools / General / About tabs; live
+  reconfiguration without losing the conversation.
+- **Single instance**: Unix-socket guard; second invocations forward
+  `--toggle` / `--show` / `--quit` to the running popup.
+- **Headless CLI**: `keyai --ask "…"` streams answers to stdout;
+  `--set-key ID` stores a piped API key in the OS keyring (never echoed);
+  `--provider`, `--config`, `--verbose`, `--purge`.
+- **Packaging**: user-local installer (`packaging/install-linux.sh`,
+  `--uninstall` / `--purge-data`), desktop entry, SVG icon, release
+  workflow producing `keyai-<version>-x86_64-linux.tar.gz`.
+- **Docs**: README plus provider, config, hotkey, architecture, and
+  privacy guides.
+
+<!-- Mirrors REPO_URL in src/app/settings.rs. -->
+[0.1.0]: https://github.com/MonsterV82152/KeyAI/releases/tag/v0.1.0
