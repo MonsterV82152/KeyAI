@@ -64,6 +64,9 @@ enabled = true
 max_bytes = 2000000            # ~2 MB download cap per fetch
 max_chars = 12000              # default cap on returned page text (model may override per call)
 timeout_secs = 15              # total request timeout, including redirects
+renderer = "auto"              # auto | static | reader (see below)
+reader_url = "https://r.jina.ai/"  # JavaScript-rendering reader base; target URL is appended
+# reader_api_key_env = "JINA_API_KEY"  # optional env var holding a reader API key
 
 [tools.file_search]
 enabled = true
@@ -164,6 +167,31 @@ max_bytes = 262144             # 256 KiB cap per read
     `truncated: true`); `max_chars` is the default text cap (the model can
     pass its own `max_chars` per call); overflow appends `…[truncated]`.
   - `timeout_secs` bounds the whole request including redirects (max 5 hops).
+  - **`renderer`** selects how pages are fetched:
+    - `auto` (default) — static GET + extraction first; when the result is
+      empty or looks like a client-rendered JavaScript app shell (an empty
+      `#root`/`#app`/`#__next`/`#__nuxt` mount, a `<noscript>` asking to enable
+      JavaScript, or a script-heavy page with minimal text), it falls back to
+      the reader and keeps whichever yields more text. If the reader fails,
+      the static result is returned with a `note` (or a clear error when both
+      are empty).
+    - `static` — never use the reader (the original behavior).
+    - `reader` — always render through the reader service.
+    The output JSON carries a `renderer` field (`"static"` or `"reader"`), and
+    the UI status shows `fetched <host> via reader (N chars)` for rendered pages.
+  - **`reader_url`** is the reader service base; the absolute target URL is
+    appended (`https://r.jina.ai/<target>`). It is config-trusted like a
+    provider `base_url`, so a self-hosted reader on a local host works. Reader
+    requests get a 30 s timeout and a `max(max_bytes, 4 MB)` download cap.
+    **Privacy:** in `auto`/`reader` modes the target URL is sent to this
+    third-party renderer (default `r.jina.ai`); `static` mode never leaves your
+    machine except to the target site. See [PRIVACY.md](PRIVACY.md).
+  - **Reader API key (optional):** the reader works keyless (rate-limited). For
+    higher limits, store a key in the keyring under `tool:web_fetch:reader`
+    (Settings → Tools), or set `reader_api_key_env` / `KEYAI_READER_API_KEY` /
+    `JINA_API_KEY`. Resolution order: `reader_api_key_env` →
+    `KEYAI_READER_API_KEY` → `JINA_API_KEY` → keyring. The key is never written
+    to the config.
 
 ## Example: local Ollama as the active provider
 

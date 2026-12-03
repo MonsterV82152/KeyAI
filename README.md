@@ -22,7 +22,8 @@ OpenAI-compatible endpoint.
   status lines.
 - **Built-in tools** — `web_search` (keyless Bing/DuckDuckGo/Mojeek fallback
   chain; Brave, Tavily, self-hosted SearXNG optional), `web_fetch` (reads a
-  page's full text so answers aren't limited to search snippets),
+  page's full text so answers aren't limited to search snippets — and renders
+  JavaScript pages/SPAs via an automatic reader fallback),
   `file_search` (gitignore-aware grep over your chosen roots), `read_file`
   (line-numbered reads). All read-only; file tools root-allowlisted with
   sensitive-file denial, web fetch SSRF-guarded (public sites only).
@@ -177,10 +178,16 @@ Tools or `[tools.*]` in the config):
   results to one domain.
 - **`web_fetch`** — fetches a page and returns its readable main text (HTML
   stripped via the `scraper` crate), so the model can read full content
-  instead of relying on short search snippets. HTML and plain text only;
-  2 MB download / 12 000 char caps by default. An SSRF guard rejects
-  localhost, private, and link-local targets — including hostnames that
-  resolve to them — and re-checks every redirect.
+  instead of relying on short search snippets. **JavaScript pages work too:**
+  in `auto` mode (default) a static fetch that comes back as an empty SPA shell
+  falls back to a reader service (Jina Reader, `r.jina.ai`) that renders the
+  page and returns its full text; `static` mode disables this, `reader` mode
+  always renders. HTML and plain text only; 2 MB download / 12 000 char caps by
+  default. An SSRF guard rejects localhost, private, and link-local targets —
+  including hostnames that resolve to them — and re-checks every redirect.
+  Note: `auto`/`reader` modes send the target URL to the third-party renderer
+  (see [docs/PRIVACY.md](docs/PRIVACY.md)); an optional reader key lifts rate
+  limits.
 - **`file_search`** — literal or regex search over configured roots
   (default `~/Workspace`, `~/projects`, `~/Documents`), gitignore-aware.
 - **`read_file`** — line-numbered file reads with optional line ranges,

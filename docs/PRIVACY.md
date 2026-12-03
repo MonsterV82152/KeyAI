@@ -31,6 +31,18 @@ else phones home.
   the fetched page text then travels to your chat provider as a tool
   result, like any other context. Fetching is read-only: plain GETs with no
   cookie jar — no forms are submitted and nothing is POSTed.
+- **Page URLs → a third-party renderer (only in `auto`/`reader` mode).** To
+  read JavaScript-rendered pages (single-page apps), `web_fetch` can fall back
+  to a reader service: it sends the target URL to `reader_url` (default
+  `https://r.jina.ai/`, Jina Reader) as `GET <reader_url><target>`, and the
+  service fetches/renders the page and returns its text. So in `auto` (the
+  default) and `reader` modes, the URL you ask to read is disclosed to that
+  third party, which sees the request and renders the page on your behalf.
+  Set `renderer = "static"` to disable this entirely — static mode only ever
+  contacts the target site directly. An optional reader API key (keyring
+  `tool:web_fetch:reader`, or `JINA_API_KEY`) travels only to the reader as a
+  bearer header; the reader works keyless (rate-limited) without one. You can
+  also point `reader_url` at your own self-hosted renderer.
 - **File contents → your chat provider, only via tools.** `file_search`
   sends matching snippets and `read_file` sends (capped, line-numbered)
   file content back to the model as tool results, which then travel to the
@@ -58,11 +70,11 @@ only permitted for loopback/private-LAN hosts.
 ### Keys
 
 In precedence order: environment variables → OS keyring (Secret Service,
-service `dev.keyai.KeyAI`, accounts `provider:<id>` and
-`tool:web_search:<brave|tavily>`) → an **opt-in** plaintext fallback in
-`config.toml`, which is written atomically with mode `0600`. Keys are never
-logged, and debug output redacts them. You can delete stored keys from
-Settings at any time.
+service `dev.keyai.KeyAI`, accounts `provider:<id>`,
+`tool:web_search:<brave|tavily>`, and `tool:web_fetch:reader`) → an **opt-in**
+plaintext fallback in `config.toml`, which is written atomically with mode
+`0600`. Keys are never logged, and debug output redacts them. You can delete
+stored keys from Settings at any time.
 
 ### Logs
 
@@ -109,6 +121,11 @@ not even advertised to the model.
   (max 5 hops); blocked hops abort the fetch.
 - **Content limits:** HTML/plain-text only; downloads capped at ~2 MB and
   returned text at 12 000 chars by default (`[tools.web_fetch]`).
+- **Reader fallback:** the original target URL is still SSRF-vetted before any
+  reader request; `reader_url` is a config-trusted endpoint (like a provider
+  `base_url`), reader redirects are re-validated against the same guard, and
+  reader downloads are capped at `max(max_bytes, 4 MB)`. `renderer = "static"`
+  disables the reader entirely.
 
 ## Prompt-injection stance
 

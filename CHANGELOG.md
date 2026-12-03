@@ -52,6 +52,18 @@ Initial public release.
   ~400-char cap), optional `site` domain filter on `web_search`, and a
   system prompt that directs the model to read authoritative pages with
   `web_fetch` and cite the URLs it actually read.
+- **JavaScript-page support in `web_fetch`**: client-rendered SPAs no longer
+  come back as empty shells. New `[tools.web_fetch] renderer` (`auto` default,
+  `static`, `reader`): `auto` fetches statically first and, when the HTML looks
+  like a JS app shell (empty `#root`/`#app` mount, enable-JavaScript
+  `<noscript>`, or script-heavy with minimal text), falls back to a
+  JavaScript-rendering reader (Jina Reader, `reader_url`, default
+  `https://r.jina.ai/`) and keeps the richer result. Optional reader API key
+  (keyring `tool:web_fetch:reader`, or `reader_api_key_env` /
+  `KEYAI_READER_API_KEY` / `JINA_API_KEY`) lifts rate limits; keyless works.
+  Output JSON gains a `renderer` field; the UI shows `via reader`. Configurable
+  in Settings → Tools and onboarding. `static` mode never contacts the reader
+  (privacy); see docs/PRIVACY.md.
 - **Session history**: local SQLite (WAL), 30-day retention with
   `keyai --purge`, browse/resume/delete/clear-all in the app, in-memory
   mode with retention 0.

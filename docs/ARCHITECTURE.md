@@ -24,7 +24,8 @@ src/agent.rs           the agent loop: stream → tools → persist → repeat
 src/tools/             Tool trait, registry, shared context + security guards
   mod.rs               Registry, ToolContext, ToolOutput, helpers
   web_search.rs        bing/ddg/mojeek keyless chain + brave/tavily/searxng
-  web_fetch.rs         page scraping → readable text (scraper/html5ever)
+  web_fetch.rs         page scraping → readable text (scraper/html5ever);
+                       auto/static/reader renderer (Jina Reader JS fallback)
   file_search.rs       gitignore-aware literal/regex search (ignore crate)
   read_file.rs         line-numbered reads with ranges and byte caps
   guard.rs             file: root allowlist + sensitive-name deny (symlink-safe)
@@ -102,6 +103,28 @@ occur). Extraction uses `scraper` (html5ever): chrome/script nodes are
 detached, `<article>`/`<main>`/`[role=main]` is preferred over `<body>`, and
 block elements become newline-separated text. Downloads are byte-capped and
 returned text char-capped (`[tools.web_fetch]`).
+
+**Renderer fallback (JavaScript pages).** A static GET of a client-rendered
+SPA returns an empty app shell. `fetch_validated` dispatches on
+`[tools.web_fetch] renderer`:
+
+- `static` — the original static fetch + extraction only.
+- `reader` — fetch through the reader service directly.
+- `auto` (default) — static first; `looks_like_js_shell(html, extracted_len)`
+  flags an empty result, or a very short result (< 200 chars) carrying a shell
+  signal (an empty/near-empty `#root`/`#app`/`#__next`/`#__nuxt` mount, a
+  `<noscript>` asking to enable JavaScript, or ≥ 3 scripts with minimal text).
+  On a flag, `fetch_via_reader` does `GET {reader_url}{target}` (Jina Reader,
+  30 s timeout, `max(max_bytes, 4 MB)` cap, optional bearer key from
+  `resolve_reader_key`), parses the `Title:` / `Markdown Content:` response,
+  and the richer of the two results wins. If the reader fails, the static
+  result is kept with a `note`, or a clear error is returned when both are
+  empty.
+
+The original target is SSRF-vetted in `run` before any dispatch; the reader
+re-checks scheme/host via the guard and treats `reader_url` as config-trusted
+(like a provider `base_url`). The output JSON carries `renderer`
+(`"static"`/`"reader"`), and the UI display reflects it (`via reader`).
 
 ### `SecretStore` (secret.rs)
 
