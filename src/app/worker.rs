@@ -46,6 +46,13 @@ pub enum WorkerRequest {
         session_id: i64,
         prompt: String,
     },
+    /// Manual `/compact`: summarize the session's older messages instead of
+    /// running a model turn. `focus` carries optional emphasis instructions.
+    Compact {
+        turn: u64,
+        session_id: i64,
+        focus: Option<String>,
+    },
     ListSessions,
     LoadSession {
         session_id: i64,
@@ -107,6 +114,16 @@ impl std::fmt::Debug for WorkerRequest {
                 .field("turn", turn)
                 .field("session_id", session_id)
                 .field("prompt", prompt)
+                .finish(),
+            Self::Compact {
+                turn,
+                session_id,
+                focus,
+            } => f
+                .debug_struct("Compact")
+                .field("turn", turn)
+                .field("session_id", session_id)
+                .field("focus", focus)
                 .finish(),
             Self::ListSessions => write!(f, "ListSessions"),
             Self::LoadSession { session_id } => f
@@ -502,6 +519,50 @@ fn handle_request(
                 let _ = ev_tx.send(WorkerEvent::Agent { turn, event });
                 ev_ctx.request_repaint();
             });
+            emit(
+                events,
+                ctx,
+                WorkerEvent::TurnEnded {
+                    turn,
+                    error: result.err().map(|e| e.to_string()),
+                },
+            )
+        }
+        WorkerRequest::Compact {
+            turn,
+            session_id,
+            focus,
+        } => {
+            let Some(agent) = &state.agent else {
+                return emit(
+                    events,
+                    ctx,
+                    WorkerEvent::TurnEnded {
+                        turn,
+                        error: Some(no_provider_message()),
+                    },
+                );
+            };
+            let cancel = agent.cancel_handle();
+            cancel.store(false, Ordering::SeqCst);
+            state.current_session = Some(session_id);
+            let ev_tx = events.clone();
+            let ev_ctx = ctx.clone();
+            let result = agent
+                .compact(session_id, focus.as_deref(), &mut |event| {
+                    let _ = ev_tx.send(WorkerEvent::Agent { turn, event });
+                    ev_ctx.request_repaint();
+                })
+                .map(|info| {
+                    if info.messages_summarized == 0 {
+                        // Nothing folded away: still tell the user.
+                        let _ = events.send(WorkerEvent::Agent {
+                            turn,
+                            event: AgentEvent::Note(info.note()),
+                        });
+                        ctx.request_repaint();
+                    }
+                });
             emit(
                 events,
                 ctx,

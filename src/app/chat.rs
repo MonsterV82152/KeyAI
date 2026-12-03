@@ -166,6 +166,13 @@ fn transcript(ui: &mut egui::Ui, app: &mut KeyAiApp) {
                             ui.label(&msg.text);
                         });
                     }
+                    Role::System => {
+                        if let Some(summary) = &msg.summary {
+                            compaction_block(ui, &mut app.md, theme, &msg.text, summary, idx);
+                        } else {
+                            ui.label(RichText::new(&msg.text).small().color(theme.muted()));
+                        }
+                    }
                     Role::Assistant => {
                         if !msg.text.is_empty() {
                             app.md.show(ui, &msg.text);
@@ -197,6 +204,30 @@ fn transcript(ui: &mut egui::Ui, app: &mut KeyAiApp) {
                 app.state.scroll_to_bottom = false;
             }
         });
+}
+
+/// Compaction divider: the status note plus a collapsible briefing of the
+/// folded-away conversation. Collapsed by default so long summaries never
+/// dominate the transcript; `idx` keeps the collapsing state stable.
+fn compaction_block(
+    ui: &mut egui::Ui,
+    md: &mut super::markdown::MarkdownRenderer,
+    theme: Theme,
+    note: &str,
+    summary: &str,
+    idx: usize,
+) {
+    ui.label(RichText::new(note).small().color(theme.muted()));
+    egui::CollapsingHeader::new(
+        RichText::new("— earlier conversation compacted (click to view summary) —")
+            .small()
+            .color(theme.muted()),
+    )
+    .id_salt(("keyai-compaction", idx))
+    .default_open(false)
+    .show(ui, |ui| {
+        md.show(ui, summary);
+    });
 }
 
 /// Expandable tool trace: collapsed it is the compact status line
@@ -420,6 +451,68 @@ mod tests {
         assert!(expanded.contains("Result"), "{expanded}");
         assert!(expanded.contains("\"query\": \"rust\""));
         assert!(expanded.contains("[{\"title\":\"a\"}]"));
+        out.drop_without_applying_deltas();
+    }
+
+    #[test]
+    fn compaction_divider_collapsed_and_expanded() {
+        let ctx = egui::Context::default();
+        let theme = Theme::from_config("dark");
+        let mut md = crate::app::markdown::MarkdownRenderer::new();
+        let render = |frame: u64, open: bool, md: &mut crate::app::markdown::MarkdownRenderer| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(600.0, 400.0),
+                )),
+                time: Some(frame as f64 * 0.05),
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| {
+                if open {
+                    ui.vertical(|child| {
+                        let id = child
+                            .make_persistent_id(egui::IdSalt::new(("keyai-compaction", 0usize)));
+                        let mut state =
+                            egui::collapsing_header::CollapsingState::load_with_default_open(
+                                child.ctx(),
+                                id,
+                                false,
+                            );
+                        state.set_open(true);
+                        state.store(child.ctx());
+                    });
+                }
+                compaction_block(
+                    ui,
+                    md,
+                    theme,
+                    "Compacted conversation — summarized 8 earlier messages.",
+                    "- key briefing point",
+                    0,
+                );
+            })
+        };
+        let out = render(0, false, &mut md);
+        let collapsed = frame_text(&out);
+        assert!(
+            collapsed.contains("summarized 8 earlier messages"),
+            "{collapsed}"
+        );
+        assert!(
+            collapsed.contains("earlier conversation compacted"),
+            "{collapsed}"
+        );
+        assert!(!collapsed.contains("key briefing point"));
+        out.drop_without_applying_deltas();
+
+        let mut out = render(1, true, &mut md);
+        for frame in 2..12 {
+            out.drop_without_applying_deltas();
+            out = render(frame, true, &mut md);
+        }
+        let expanded = frame_text(&out);
+        assert!(expanded.contains("key briefing point"), "{expanded}");
         out.drop_without_applying_deltas();
     }
 

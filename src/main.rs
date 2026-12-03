@@ -56,7 +56,12 @@ fn run(cli: &Cli) -> Result<()> {
     }
 
     if let Some(prompt) = &cli.ask {
-        return ask(&config, cli.provider.as_deref(), prompt);
+        return ask(
+            &config,
+            cli.provider.as_deref(),
+            prompt,
+            cli.continue_session,
+        );
     }
 
     if let Some(binding) = &cli.install_hotkey {
@@ -259,11 +264,20 @@ fn set_key(account_arg: &str) -> Result<()> {
 /// Headless one-shot agent turn: streams assistant text to stdout, tool
 /// status to stderr, and exits non-zero with a concise message on failure.
 ///
+/// `--continue` (or a `/compact [focus]` prompt) reuses the most recent
+/// session instead of creating a fresh one; `/compact` runs compaction and
+/// prints its note instead of asking the model.
+///
 /// Retry duplication guard: on a TTY, deltas stream live and a retry rolls
 /// the cursor back to the attempt start (DECSC/DECRC) and erases the partial
 /// text. When stdout is piped, deltas are buffered per attempt and committed
 /// on success, so a discarded attempt never leaks into the output.
-fn ask(config: &Config, provider_id: Option<&str>, prompt: &str) -> Result<()> {
+fn ask(
+    config: &Config,
+    provider_id: Option<&str>,
+    prompt: &str,
+    continue_session: bool,
+) -> Result<()> {
     let id = provider_id.unwrap_or(&config.active_provider);
     let profile = config.providers.get(id).ok_or_else(|| {
         KeyAiError::Config(format!("provider '{id}' is not present in [providers]"))
@@ -276,8 +290,31 @@ fn ask(config: &Config, provider_id: Option<&str>, prompt: &str) -> Result<()> {
     } else {
         Storage::open(&paths::db_file()?)?
     };
-    let session_id = storage.create_session(id, &profile.model)?;
+    let compact_focus = keyai::agent::parse_compact(prompt);
+    let session_id = if continue_session || compact_focus.is_some() {
+        match storage.list_sessions(1)?.first() {
+            Some(row) => row.id,
+            None => storage.create_session(id, &profile.model)?,
+        }
+    } else {
+        storage.create_session(id, &profile.model)?
+    };
     let agent = Agent::new(provider, config.clone(), storage, Arc::new(keyring))?;
+
+    // Manual compaction: no model turn, just the summary + note.
+    if let Some(focus) = compact_focus {
+        let info = agent.compact(
+            session_id,
+            (!focus.is_empty()).then_some(focus.as_str()),
+            &mut |event| {
+                if let AgentEvent::Note(text) = event {
+                    eprintln!("{text}");
+                }
+            },
+        )?;
+        println!("{}", info.note());
+        return Ok(());
+    }
 
     let mut stdout = std::io::stdout();
     let tty = stdout.is_terminal();
@@ -318,6 +355,17 @@ fn ask(config: &Config, provider_id: Option<&str>, prompt: &str) -> Result<()> {
         }
         // Done needs no extra output; errors are reported by main().
         AgentEvent::Done { .. } | AgentEvent::Error(_) => {}
+        AgentEvent::Compacted {
+            messages_summarized,
+            freed_tokens_estimate,
+            ..
+        } => {
+            eprintln!(
+                "[compact] summarized {messages_summarized} earlier messages \
+                 (~{freed_tokens_estimate} tokens freed)"
+            );
+        }
+        AgentEvent::Note(text) => eprintln!("{text}"),
     });
     // Commit whatever the final attempt produced (also on failure, mirroring
     // the old live output), then terminate the streamed line.

@@ -21,6 +21,8 @@ use super::View;
 pub enum Role {
     User,
     Assistant,
+    /// A system note or the compaction divider (never model output).
+    System,
 }
 
 /// One tool invocation shown as an expandable status line under an answer.
@@ -49,6 +51,9 @@ pub struct UiMessage {
     pub tool_trace: Vec<ToolTrace>,
     /// True while assistant text is still arriving.
     pub streaming: bool,
+    /// `Some(briefing)` marks a compaction divider: a collapsible block
+    /// showing the persisted summary of the earlier conversation.
+    pub summary: Option<String>,
 }
 
 impl UiMessage {
@@ -58,6 +63,7 @@ impl UiMessage {
             text: text.into(),
             tool_trace: Vec::new(),
             streaming: false,
+            summary: None,
         }
     }
 
@@ -67,6 +73,30 @@ impl UiMessage {
             text: text.into(),
             tool_trace: Vec::new(),
             streaming,
+            summary: None,
+        }
+    }
+
+    /// A plain system note (e.g. "Nothing to compact…").
+    pub fn system_note(text: impl Into<String>) -> Self {
+        Self {
+            role: Role::System,
+            text: text.into(),
+            tool_trace: Vec::new(),
+            streaming: false,
+            summary: None,
+        }
+    }
+
+    /// The compaction divider: `note` is the status line, `summary` the
+    /// collapsible briefing of the folded-away conversation.
+    pub fn compaction_divider(note: impl Into<String>, summary: impl Into<String>) -> Self {
+        Self {
+            role: Role::System,
+            text: note.into(),
+            tool_trace: Vec::new(),
+            streaming: false,
+            summary: Some(summary.into()),
         }
     }
 }
@@ -74,6 +104,23 @@ impl UiMessage {
 /// Push a user prompt onto the transcript.
 pub fn push_user(transcript: &mut Vec<UiMessage>, text: &str) {
     transcript.push(UiMessage::user(text));
+}
+
+/// Push a plain system note onto the transcript.
+pub fn push_note(transcript: &mut Vec<UiMessage>, text: &str) {
+    transcript.push(UiMessage::system_note(text));
+}
+
+/// Insert the compaction divider. When an assistant segment is still
+/// streaming (autocompact mid-turn), the divider goes BEFORE it so incoming
+/// deltas keep flowing into the open segment.
+pub fn push_compaction(transcript: &mut Vec<UiMessage>, note: &str, summary: &str) {
+    let divider = UiMessage::compaction_divider(note, summary);
+    let insert_at = match transcript.last() {
+        Some(m) if m.role == Role::Assistant && m.streaming => transcript.len() - 1,
+        _ => transcript.len(),
+    };
+    transcript.insert(insert_at, divider);
 }
 
 /// Open an empty streaming assistant segment (called when a turn starts).
@@ -230,6 +277,14 @@ pub fn transcript_from_rows(rows: &[MessageRow]) -> Vec<UiMessage> {
                     out.push(UiMessage::assistant(String::new(), false));
                 }
                 out.last_mut().expect("pushed above").tool_trace.push(trace);
+            }
+            "summary" => {
+                // Compaction point: older messages stay listed above; the
+                // divider marks where the model context was folded.
+                out.push(UiMessage::compaction_divider(
+                    "Earlier conversation compacted.",
+                    row.content.clone(),
+                ));
             }
             // "system" and unknown roles are not shown.
             _ => {}
@@ -458,6 +513,7 @@ mod tests {
             text: text.to_string(),
             tool_trace: Vec::new(),
             streaming: false,
+            summary: None,
         }
     }
 
@@ -931,5 +987,64 @@ mod tests {
             crate::agent::TOOL_TRACE_RESULT_CAP + 1
         );
         assert!(result.ends_with('…'));
+    }
+
+    // ---- compaction divider & system notes ----
+
+    #[test]
+    fn summary_row_becomes_a_divider_between_old_and_new() {
+        let rows = vec![
+            row("user", "old question"),
+            row("assistant", "old answer"),
+            row("summary", "- the briefing"),
+            row("user", "new question"),
+            row("assistant", "new answer"),
+        ];
+        let t = transcript_from_rows(&rows);
+        assert_eq!(t.len(), 5);
+        // Older messages stay visible above the divider.
+        assert_eq!(t[0].role, Role::User);
+        assert_eq!(t[1].text, "old answer");
+        assert_eq!(t[2].role, Role::System);
+        assert_eq!(t[2].summary.as_deref(), Some("- the briefing"));
+        assert_eq!(t[3].text, "new question");
+        assert_eq!(t[4].text, "new answer");
+        // The divider is not an answer (Ctrl+C fallback skips it).
+        let mut state = AppState::new(10);
+        state.transcript = t;
+        assert_eq!(state.last_answer(), Some("new answer"));
+    }
+
+    #[test]
+    fn push_compaction_inserts_before_an_open_streaming_segment() {
+        let mut t = Vec::new();
+        push_user(&mut t, "hi");
+        begin_assistant(&mut t);
+        append_delta(&mut t, "partial");
+        push_compaction(&mut t, "Compacted conversation.", "- briefing");
+        assert_eq!(t.len(), 3);
+        assert_eq!(t[1].role, Role::System);
+        assert_eq!(t[1].summary.as_deref(), Some("- briefing"));
+        assert!(t[2].streaming, "streaming segment stays last");
+        // Deltas keep flowing into the open segment after the divider.
+        append_delta(&mut t, " more");
+        assert_eq!(t[2].text, "partial more");
+        assert_eq!(t.len(), 3);
+        // With no streaming segment the divider simply appends.
+        finalize(&mut t, None);
+        push_compaction(&mut t, "again", "- b2");
+        assert_eq!(t.len(), 4);
+        assert_eq!(t[3].summary.as_deref(), Some("- b2"));
+    }
+
+    #[test]
+    fn push_note_appends_a_system_entry() {
+        let mut t = Vec::new();
+        push_note(&mut t, "Nothing to compact.");
+        assert_eq!(t.len(), 1);
+        assert_eq!(t[0].role, Role::System);
+        assert_eq!(t[0].text, "Nothing to compact.");
+        assert!(t[0].summary.is_none());
+        assert!(!t[0].streaming);
     }
 }

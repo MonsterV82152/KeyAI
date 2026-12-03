@@ -700,3 +700,83 @@ fn headless_cold_start_with_key_goes_straight_to_chat() {
     app.drain_events();
     server.finish();
 }
+
+/// `/compact` typed into the prompt box runs compaction instead of a model
+/// turn: the transcript gets the user command plus a compaction divider
+/// (no empty assistant segment), and the chat view renders it.
+#[test]
+fn headless_slash_compact_renders_divider() {
+    let server = MockServer::start(vec![
+        MockReply::sse(sse_text(&["one"])),
+        MockReply::sse(sse_text(&["two"])),
+        MockReply::sse(sse_text(&["three"])),
+        MockReply::sse(sse_text(&["- gui briefing"])),
+    ]);
+    let mut config = quiet_config(&server.base_url(), "mock-model");
+    config.app.autocompact = false; // manual path under test
+    config.providers.get_mut("mock").unwrap().context_limit = 12;
+    let ctx = egui::Context::default();
+    let (_cmd_tx, cmd_rx) = mpsc::channel();
+    let mut app = KeyAiApp::new_headless(
+        &ctx,
+        config.clone(),
+        "mock".to_string(),
+        Some(spec(&config, None)),
+        cmd_rx,
+        Arc::new(InMemoryStore::new()),
+    );
+    pump_until(&mut app, |a| a.state.session_id.is_some(), "session");
+    for prompt in ["q0", "q1", "q2"] {
+        app.state.input = prompt.to_string();
+        app.send_prompt();
+        pump_until(
+            &mut app,
+            |a| !a.state.streaming && a.state.last_answer().is_some(),
+            "answer",
+        );
+    }
+    app.state.input = "/compact keep facts".to_string();
+    app.send_prompt();
+    pump_until(
+        &mut app,
+        |a| {
+            !a.state.streaming
+                && a.state
+                    .transcript
+                    .last()
+                    .is_some_and(|m| m.summary.is_some())
+        },
+        "compaction divider",
+    );
+    let divider = app.state.transcript.last().unwrap();
+    assert_eq!(divider.summary.as_deref(), Some("- gui briefing"));
+    assert!(divider.text.contains("summarized 2 earlier messages"));
+    // The command is visible as a user entry; no assistant segment opened.
+    let roles: Vec<_> = app.state.transcript.iter().map(|m| m.role).collect();
+    use keyai::app::state::Role;
+    assert_eq!(
+        roles,
+        vec![
+            Role::User,
+            Role::Assistant,
+            Role::User,
+            Role::Assistant,
+            Role::User,
+            Role::Assistant,
+            Role::User,
+            Role::System,
+        ]
+    );
+    assert_eq!(app.state.transcript[6].text, "/compact keep facts");
+    assert!(app.state.error.is_none());
+    render_view(&ctx, &mut app);
+    app.quit(&ctx);
+    std::thread::sleep(Duration::from_millis(200));
+    app.drain_events();
+    let requests = server.finish();
+    assert_eq!(requests.len(), 4);
+    assert!(requests[3].json_body()["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Emphasize: keep facts"));
+}

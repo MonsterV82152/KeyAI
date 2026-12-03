@@ -200,7 +200,9 @@ impl KeyAiApp {
 
     // ---- actions ----
 
-    /// Send the prompt box contents as a new user turn.
+    /// Send the prompt box contents as a new user turn. A `/compact [focus]`
+    /// prompt runs compaction instead of a model turn (no assistant segment
+    /// is opened; the compaction divider/note lands in the transcript).
     pub fn send_prompt(&mut self) {
         let prompt = self.state.input.trim().to_string();
         if prompt.is_empty() || !self.state.can_send() {
@@ -219,18 +221,26 @@ impl KeyAiApp {
         self.state.error = None;
         self.state.retry_status = None;
         state::push_user(&mut self.state.transcript, &prompt);
-        state::begin_assistant(&mut self.state.transcript);
+        let compact_focus = crate::agent::parse_compact(&prompt);
+        if compact_focus.is_none() {
+            state::begin_assistant(&mut self.state.transcript);
+        }
         self.state.input.clear();
         self.state.scroll_to_bottom = true;
         self.state.focus_input = true;
-        if tx
-            .send(WorkerRequest::RunTurn {
+        let request = match compact_focus {
+            Some(focus) => WorkerRequest::Compact {
+                turn,
+                session_id,
+                focus: (!focus.is_empty()).then_some(focus),
+            },
+            None => WorkerRequest::RunTurn {
                 turn,
                 session_id,
                 prompt,
-            })
-            .is_err()
-        {
+            },
+        };
+        if tx.send(request).is_err() {
             self.state.streaming = false;
             self.state.active_turn = 0;
             self.state.error = Some("the agent worker is not running".to_string());
@@ -965,6 +975,20 @@ impl KeyAiApp {
                         self.state.retry_status = None;
                         state::finalize(transcript, None);
                         self.state.error = Some(msg);
+                    }
+                    AgentEvent::Compacted {
+                        messages_summarized,
+                        freed_tokens_estimate,
+                        summary,
+                    } => {
+                        let note = format!(
+                            "Compacted conversation — summarized {messages_summarized} earlier \
+                             messages (~{freed_tokens_estimate} tokens freed)."
+                        );
+                        state::push_compaction(transcript, &note, &summary);
+                    }
+                    AgentEvent::Note(text) => {
+                        state::push_note(transcript, &text);
                     }
                 }
             }

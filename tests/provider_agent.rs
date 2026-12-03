@@ -440,6 +440,245 @@ roots = ["{}"]
 }
 
 #[test]
+fn agent_autocompacts_at_80_percent_with_small_limit() {
+    // limit 4000 * 0.8 = 3200; 8 turns of ~2000-char messages exceed it.
+    let server = MockServer::start(vec![
+        MockReply::sse(sse_text(&["- auto briefing"])),
+        MockReply::sse(sse_text(&["ok"])),
+    ]);
+    let mut profile = profile(server.base_url());
+    profile.context_limit = 4000;
+    let provider = build_provider(&profile, Some("k")).unwrap();
+    let storage = Storage::open_in_memory().unwrap();
+    let session = storage.create_session("mock", "mock-model").unwrap();
+    for i in 0..8 {
+        storage
+            .append_message(
+                session,
+                "user",
+                &format!("q{i} {}", "x".repeat(2000)),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        storage
+            .append_message(
+                session,
+                "assistant",
+                &format!("a{i} {}", "y".repeat(2000)),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+    }
+    let mut config = Config::default();
+    config.tools.web_search.enabled = false;
+    let agent = Agent::new(provider, config, storage, Arc::new(InMemoryStore::new())).unwrap();
+    let mut events = Vec::new();
+    let text = agent
+        .run_turn(session, "next question", &mut |e| events.push(e))
+        .unwrap();
+    assert_eq!(text, "ok");
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, AgentEvent::Compacted { .. })));
+    let rows = agent.storage().load_messages(session).unwrap();
+    assert_eq!(rows.len(), 19); // 16 seeded + summary + prompt + answer
+    let requests = server.finish();
+    assert_eq!(requests.len(), 2);
+    let summary_body = requests[0].json_body();
+    assert_eq!(summary_body["max_tokens"], 3000);
+    assert!(summary_body["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("You compress conversations"));
+    let turn_messages = requests[1].json_body()["messages"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(turn_messages[1]["content"]
+        .as_str()
+        .unwrap()
+        .starts_with("[Conversation summary]"));
+    assert!(!turn_messages
+        .iter()
+        .any(|m| m["content"].as_str().unwrap_or("").contains("q0")));
+    assert_eq!(turn_messages.last().unwrap()["content"], "next question");
+}
+
+#[test]
+fn agent_overflow_error_compacts_and_retries() {
+    let server = MockServer::start(vec![
+        MockReply::json(
+            400,
+            r#"{"error":{"message":"This model's maximum context length is 4000 tokens. However, your messages resulted in 9000 tokens."}}"#,
+        ),
+        MockReply::sse(sse_text(&["- overflow briefing"])),
+        MockReply::sse(sse_text(&["ok"])),
+    ]);
+    let mut profile = profile(server.base_url());
+    profile.context_limit = 4000;
+    let provider = build_provider(&profile, Some("k")).unwrap();
+    let storage = Storage::open_in_memory().unwrap();
+    let session = storage.create_session("mock", "mock-model").unwrap();
+    for i in 0..4 {
+        storage
+            .append_message(
+                session,
+                "user",
+                &format!("q{i} {}", "x".repeat(2000)),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+        storage
+            .append_message(
+                session,
+                "assistant",
+                &format!("a{i} {}", "y".repeat(2000)),
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+    }
+    let mut config = Config::default();
+    config.tools.web_search.enabled = false;
+    config.app.autocompact = false; // isolate the overflow path
+    let agent = Agent::new(provider, config, storage, Arc::new(InMemoryStore::new())).unwrap();
+    let mut events = Vec::new();
+    let text = agent
+        .run_turn(session, "next", &mut |e| events.push(e))
+        .unwrap();
+    assert_eq!(text, "ok");
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, AgentEvent::Compacted { .. })));
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, AgentEvent::Retry { attempt: 1, .. })));
+    let requests = server.finish();
+    assert_eq!(requests.len(), 3); // rejected turn, summary call, compacted retry
+    let retry_messages = requests[2].json_body()["messages"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(retry_messages[1]["content"]
+        .as_str()
+        .unwrap()
+        .starts_with("[Conversation summary]"));
+    assert!(!retry_messages
+        .iter()
+        .any(|m| m["content"].as_str().unwrap_or("").contains("q0")));
+}
+
+/// Headless compaction over a persistent file DB: `/compact` targets the
+/// most recent session, `--continue` chains turns, and a tiny context limit
+/// makes autocompact fire on a later turn.
+#[test]
+fn cli_compact_and_continue_headlessly() {
+    let server = MockServer::start(vec![
+        MockReply::sse(sse_text(&["answer zero"])),
+        MockReply::sse(sse_text(&["answer one"])),
+        MockReply::sse(sse_text(&["answer two"])),
+        MockReply::sse(sse_text(&["- briefing one"])),
+        MockReply::sse(sse_text(&["- briefing two"])),
+        MockReply::sse(sse_text(&["answer three"])),
+    ]);
+    let tmp = tempfile::tempdir().unwrap();
+    let config_path = tmp.path().join("config.toml");
+    std::fs::write(
+        &config_path,
+        format!(
+            r#"version = 1
+active_provider = "mock"
+[app]
+session_retention_days = 30
+[providers.mock]
+preset = "custom"
+base_url = "{}"
+model = "mock-model"
+context_limit = 40
+api_key_env = "KEYAI_TEST_MOCK_KEY"
+[tools.web_search]
+enabled = false
+"#,
+            server.base_url()
+        ),
+    )
+    .unwrap();
+    let run = |args: &[&str]| run_cli(&config_path, tmp.path(), args);
+
+    // No previous session: a friendly note, no provider call.
+    let out = run(&["--ask", "/compact"]);
+    assert!(out.status.success());
+    assert!(String::from_utf8_lossy(&out.stdout).contains("Nothing to compact"));
+
+    // Three chained turns (autocompact checks are no-ops: too few turns).
+    for (prompt, answer) in [
+        ("question zero", "answer zero"),
+        ("question one", "answer one"),
+        ("question two", "answer two"),
+    ] {
+        let out = run(&["--ask", prompt, "--continue"]);
+        assert!(
+            out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout), format!("{answer}\n"));
+    }
+
+    // Manual /compact with focus: folds the oldest turn, prints the note.
+    let out = run(&["--ask", "/compact keep facts"]);
+    assert!(out.status.success());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("Compacted conversation — summarized 2 earlier messages"),
+        "{stdout}"
+    );
+
+    // Next turn: recorded usage is gone (new process), the estimate exceeds
+    // 80% of the tiny limit -> autocompact fires, then the answer streams.
+    let out = run(&["--ask", "question three", "--continue"]);
+    assert!(
+        out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&out.stdout), "answer three\n");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("[compact] summarized 3 earlier messages"),
+        "{stderr}"
+    );
+
+    let requests = server.finish();
+    assert_eq!(requests.len(), 6);
+    // The manual summarizer got the focus instructions.
+    assert!(requests[3].json_body()["messages"][1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Emphasize: keep facts"));
+    // The final turn carries only the latest summary + kept tail.
+    let last = requests[5].json_body()["messages"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert!(last[1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("- briefing two"));
+    assert!(!last.iter().any(|m| m["content"]
+        .as_str()
+        .unwrap_or("")
+        .contains("question zero")));
+}
+
+#[test]
 fn cli_ask_reports_provider_errors_nonzero() {
     let server = MockServer::start(vec![MockReply::json(
         401,

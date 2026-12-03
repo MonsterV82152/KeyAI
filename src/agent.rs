@@ -9,6 +9,10 @@
 //! - tool result: `role="tool"`, content empty, `tool_name` = tool name,
 //!   `tool_args` = originating tool-call id, `tool_result` = model payload.
 //! - final assistant turn: `role="assistant"`, content = answer text.
+//! - compaction point: `role="summary"`, content = briefing text,
+//!   `tool_args` = id of the first KEPT row. Requests carry the LATEST
+//!   summary (as a labeled user message) plus the rows from that boundary
+//!   on; older rows stay in the database for the history UI.
 //!
 //! Requests carry a system prompt plus the FULL sanitized history — no
 //! message-count window and no request-time tool-payload truncation. Tool
@@ -23,6 +27,13 @@
 //! emit [`ProviderEvent::Usage`]; the agent records the latest prompt size
 //! per session. Before any usage is known (first turn), a char-based
 //! estimate (~chars/4 over the assembled request) stands in.
+//!
+//! Compaction: `/compact [focus]` (see [`parse_compact`]) and autocompact
+//! (at `app.compact_threshold` of the provider's `context_limit`, checked
+//! before each turn) fold older complete turns into a persisted `summary`
+//! row via a dedicated summarization call, keeping a clean recent tail.
+//! A context-length-exceeded provider error triggers one compact-and-retry
+//! per turn on top of the normal retry budget.
 //!
 //! Each provider round gets up to [`MAX_PROVIDER_ATTEMPTS`] attempts:
 //! provider/network errors and empty responses are retried with a short
@@ -57,6 +68,24 @@ const MAX_TOKENS_BUMP_CAP: u32 = 32_768;
 /// Char cap for tool results kept in UI traces ([`AgentEvent::ToolFinished`]).
 /// The model and storage still receive the full payload.
 pub const TOOL_TRACE_RESULT_CAP: usize = 20_000;
+/// Fraction of the context limit the kept recent tail may occupy (estimate).
+const KEEP_RECENT_FRACTION: f64 = 0.25;
+/// The kept tail always includes at least this many complete turns (a user
+/// message plus everything up to the next user message), even when that
+/// exceeds the fraction budget.
+const MIN_KEEP_TURNS: usize = 2;
+/// Completion budget for the summarization call.
+const SUMMARY_MAX_TOKENS: u32 = 3000;
+/// Per-message rendering caps for the summarization prompt only; stored
+/// history is never modified by compaction.
+const RENDER_CONTENT_CAP: usize = 8000;
+const RENDER_ARGS_CAP: usize = 500;
+const RENDER_TOOL_CAP: usize = 2000;
+
+/// System prompt for the compaction summarization call.
+const COMPRESSION_PROMPT: &str = "You compress conversations into a concise but complete briefing. \
+     Preserve all key facts, decisions, file paths, URLs, numbers, tool findings, and open questions \
+     needed to continue. Use bullet points; omit pleasantries; do not invent.";
 
 /// Incremental events for the UI / CLI.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -87,6 +116,70 @@ pub enum AgentEvent {
     Retry { attempt: u32, reason: String },
     /// The provider reported an in-stream error (the turn then fails).
     Error(String),
+    /// The conversation was compacted: older messages were folded into a
+    /// persisted summary; the model context now carries summary + recent
+    /// tail. The UI renders a compaction divider at this point.
+    Compacted {
+        messages_summarized: usize,
+        freed_tokens_estimate: u64,
+        summary: String,
+    },
+    /// A system note for the transcript (not model output).
+    Note(String),
+}
+
+/// Outcome of a compaction, for the CLI and the transcript note.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CompactionInfo {
+    /// Stored message rows folded into the summary.
+    pub messages_summarized: usize,
+    /// Estimated tokens removed from the model context (prefix minus summary).
+    pub freed_tokens_estimate: u64,
+    /// Active messages kept after the summary.
+    pub kept_messages: usize,
+    /// The briefing text persisted as the `summary` row (empty when there
+    /// was nothing to compact).
+    pub summary: String,
+}
+
+impl CompactionInfo {
+    /// User-facing transcript/CLI note.
+    pub fn note(&self) -> String {
+        if self.messages_summarized == 0 {
+            "Nothing to compact — the conversation is already small.".to_string()
+        } else {
+            format!(
+                "Compacted conversation — summarized {} earlier messages (~{} tokens freed).",
+                self.messages_summarized, self.freed_tokens_estimate
+            )
+        }
+    }
+}
+
+/// Detect the manual compaction command: `/compact` (trimmed,
+/// case-insensitive), optionally followed by focus instructions. Returns
+/// `Some(focus)` — empty when no instructions were given — or `None` for
+/// normal prompts. Pure, for unit testing.
+pub fn parse_compact(prompt: &str) -> Option<String> {
+    let trimmed = prompt.trim();
+    if trimmed.eq_ignore_ascii_case("/compact") {
+        return Some(String::new());
+    }
+    let (cmd, rest) = trimmed.split_once(char::is_whitespace)?;
+    if cmd.eq_ignore_ascii_case("/compact") {
+        Some(rest.trim().to_string())
+    } else {
+        None
+    }
+}
+
+/// Whether autocompact should fire: prompt usage at or above `threshold`
+/// fraction of the context limit. Pure, for unit testing.
+pub fn should_autocompact(usage: u64, context_limit: u32, threshold: f32) -> bool {
+    if context_limit == 0 || threshold.is_nan() || threshold <= 0.0 {
+        return false;
+    }
+    usage >= (f64::from(context_limit) * f64::from(threshold)) as u64
 }
 
 /// Runs one conversation against a provider, tools, and storage.
@@ -164,27 +257,50 @@ impl Agent {
             return Err(KeyAiError::Other("prompt must not be empty".to_string()));
         }
         self.check_cancel()?;
+        // Autocompact BEFORE appending the new prompt: the kept tail ends at
+        // a clean boundary and the new prompt lands after the summary row,
+        // so it is part of the reconstructed active context.
+        if self.config.app.autocompact {
+            let usage = self.estimate_turn_usage(session_id, user_prompt)?;
+            if should_autocompact(
+                usage,
+                self.provider.context_limit(),
+                self.config.app.compact_threshold,
+            ) {
+                log::info!(
+                    "autocompact: usage ~{usage} tokens >= {:.0}% of the {} token limit",
+                    f64::from(self.config.app.compact_threshold) * 100.0,
+                    self.provider.context_limit()
+                );
+                if let Err(e) = self.compact(session_id, None, on_event) {
+                    // Never block the turn on compaction; the overflow-retry
+                    // path gets a second chance if the provider rejects it.
+                    log::warn!("autocompact failed ({e}); continuing without compaction");
+                }
+            }
+        }
         self.storage
             .append_message(session_id, "user", user_prompt, None, None, None)?;
         self.storage.set_title_from_first_prompt(session_id)?;
         self.storage.touch_session(session_id, now_ts())?;
 
-        let mut history = self.load_history(session_id)?;
         let schemas = self.registry.schemas();
         let mut final_text = String::new();
         // Token budget for this turn: starts at the provider's configured
         // value and stays bumped once a length-truncated round raises it.
         let mut budget = self.provider.max_tokens();
         let mut budget_override: Option<u32> = None;
+        // One context-overflow compact-and-retry per turn.
+        let mut overflow_compacted = false;
 
         for _round in 0..MAX_TOOL_ROUNDS {
             self.check_cancel()?;
             let (round_text, calls) = self.stream_round(
                 session_id,
-                &history,
                 &schemas,
                 &mut budget,
                 &mut budget_override,
+                &mut overflow_compacted,
                 on_event,
             )?;
 
@@ -217,10 +333,6 @@ impl Agent {
                 Some(&args_json),
                 None,
             )?;
-            history.push(ChatMessage::assistant_with_calls(
-                round_text.clone(),
-                calls.clone(),
-            ));
 
             for (idx, call) in calls.iter().enumerate() {
                 if self.cancel.load(Ordering::SeqCst) {
@@ -259,7 +371,6 @@ impl Agent {
                     Some(&call.id),
                     Some(&content),
                 )?;
-                history.push(ChatMessage::tool_result(call.id.clone(), content));
             }
             final_text = round_text;
         }
@@ -278,23 +389,29 @@ impl Agent {
     /// Provider errors and empty responses are retried with backoff; a round
     /// that ended with `finish_reason="length"` and no content or tool calls
     /// doubles the token budget (capped) so the retry can actually finish.
+    /// A context-length-exceeded error compacts the session once per turn
+    /// (`overflow_compacted`) and retries with the shrunken request — that
+    /// bonus attempt does not consume the normal retry budget.
     /// `budget`/`budget_override` persist across the rounds of a turn.
     /// Cancellation is never retried. On the final failed attempt the error
     /// surfaces exactly as before (in-stream errors also emit `Error`).
+    /// The active history is reloaded from storage on every attempt, so a
+    /// mid-round compaction is picked up immediately.
     fn stream_round(
         &self,
         session_id: i64,
-        history: &[ChatMessage],
         schemas: &[Value],
         budget: &mut u32,
         budget_override: &mut Option<u32>,
+        overflow_compacted: &mut bool,
         on_event: &mut dyn FnMut(AgentEvent),
     ) -> Result<(String, Vec<ToolCall>)> {
         let mut attempt: u32 = 0;
         loop {
             attempt += 1;
             self.check_cancel()?;
-            let messages = build_request(history);
+            let history = self.load_active_history(session_id)?;
+            let messages = build_request(&history);
             let mut round_text = String::new();
             let mut calls: Vec<ToolCall> = Vec::new();
             let mut stream_error: Option<String> = None;
@@ -370,6 +487,30 @@ impl Agent {
                 finish_reason,
                 round_text.chars().count(),
             );
+            // Context overflow: compact once per turn and retry with the
+            // shrunken request (bonus attempt on top of the normal budget).
+            if is_context_overflow(&err) && !*overflow_compacted {
+                *overflow_compacted = true;
+                match self.compact(session_id, None, on_event) {
+                    Ok(info) if info.messages_summarized > 0 => {
+                        log::warn!(
+                            "context overflow; compacted {} messages, retrying",
+                            info.messages_summarized
+                        );
+                        on_event(AgentEvent::Retry {
+                            attempt,
+                            reason: format!(
+                                "context length exceeded — compacted {} earlier messages; retrying",
+                                info.messages_summarized
+                            ),
+                        });
+                        self.retry_backoff(attempt)?;
+                        continue;
+                    }
+                    Ok(_) => log::warn!("context overflow, but nothing left to compact"),
+                    Err(e) => log::warn!("context-overflow compaction failed: {e}"),
+                }
+            }
             if !is_retryable(&err) || attempt >= MAX_PROVIDER_ATTEMPTS {
                 if let Some(msg) = stream_error_raw {
                     on_event(AgentEvent::Error(msg));
@@ -448,9 +589,143 @@ impl Agent {
         }
     }
 
-    fn load_history(&self, session_id: i64) -> Result<Vec<ChatMessage>> {
+    /// Load the model-facing history: when a compaction `summary` row
+    /// exists, the LATEST summary (as a labeled user message) plus the kept
+    /// rows from its recorded boundary on; otherwise every convertible row.
+    /// Pre-boundary rows stay in the database for the history UI but never
+    /// reach the model.
+    fn load_active_history(&self, session_id: i64) -> Result<Vec<ChatMessage>> {
         let rows = self.storage.load_messages(session_id)?;
-        Ok(rows.iter().filter_map(row_to_message).collect())
+        Ok(active_messages(&rows))
+    }
+
+    /// Current prompt usage for the upcoming turn: the provider-reported
+    /// prompt size from this session's last round plus the new prompt's
+    /// estimate, or a full char-based estimate when no usage was reported
+    /// yet (first turn, or providers that never send usage chunks).
+    fn estimate_turn_usage(&self, session_id: i64, prompt: &str) -> Result<u64> {
+        let prompt_estimate = estimate_tokens(&[ChatMessage::user(prompt)]);
+        let recorded = self
+            .last_usage
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .filter(|(sid, _)| *sid == session_id)
+            .map(|(_, tokens)| tokens);
+        match recorded {
+            Some(tokens) => Ok(tokens + prompt_estimate),
+            None => {
+                let history = self.load_active_history(session_id)?;
+                Ok(estimate_tokens(&build_request(&history)) + prompt_estimate)
+            }
+        }
+    }
+
+    /// Compact a session: summarize everything older than a clean recent
+    /// tail into a persisted `summary` row, then emit [`AgentEvent::Compacted`].
+    ///
+    /// The full history stays in the database; only the model-facing request
+    /// shrinks (latest summary + rows after it). Works in complete turn
+    /// groups: the kept tail starts at a user-message boundary, covers at
+    /// least the last [`MIN_KEEP_TURNS`] turns, and targets at most
+    /// [`KEEP_RECENT_FRACTION`] of the context limit (estimate). `focus`
+    /// adds "Emphasize: …" instructions to the summarization call.
+    ///
+    /// Returns zeroed info (and persists nothing) when there is nothing to
+    /// summarize. Cancellation and provider failures surface as `Err`.
+    pub fn compact(
+        &self,
+        session_id: i64,
+        focus: Option<&str>,
+        on_event: &mut dyn FnMut(AgentEvent),
+    ) -> Result<CompactionInfo> {
+        self.check_cancel()?;
+        let rows = self.storage.load_messages(session_id)?;
+        let entries = compaction_entries(&rows);
+        let active: Vec<ChatMessage> = entries.iter().map(|(_, m)| m.clone()).collect();
+        let Some(split) = choose_tail_start(&active, self.provider.context_limit()) else {
+            return Ok(CompactionInfo::default());
+        };
+        let prefix = &active[..split];
+        let tail = &active[split..];
+        // The tail's first storage row becomes the new keep-boundary. Every
+        // row before it is folded into the new summary, plus any older
+        // summary row positioned after it (replaced by the new one).
+        let first_kept_idx = entries[split].0;
+        let first_kept_row_id = rows[first_kept_idx].id;
+        let messages_summarized = first_kept_idx
+            + rows[first_kept_idx..]
+                .iter()
+                .filter(|r| r.role == "summary")
+                .count();
+
+        let rendered = cap_rendered(
+            &render_for_summary(prefix),
+            (self.provider.context_limit().max(1) as usize) * 2,
+        );
+        let mut user_text = format!("Conversation to compress:\n\n{rendered}");
+        if let Some(focus) = focus.map(str::trim).filter(|f| !f.is_empty()) {
+            user_text.push_str(&format!("\n\nEmphasize: {focus}"));
+        }
+        let request = [
+            ChatMessage::system(COMPRESSION_PROMPT),
+            ChatMessage::user(user_text),
+        ];
+        let mut summary = String::new();
+        let mut stream_error: Option<String> = None;
+        self.provider.stream_chat(
+            &request,
+            &[],
+            Some(SUMMARY_MAX_TOKENS),
+            &self.cancel,
+            &mut |event| match event {
+                ProviderEvent::ContentDelta(text) => summary.push_str(&text),
+                ProviderEvent::Error(msg) => stream_error = Some(msg),
+                _ => {}
+            },
+        )?;
+        self.check_cancel()?;
+        if let Some(msg) = stream_error {
+            return Err(KeyAiError::Provider(msg));
+        }
+        let summary = summary.trim().to_string();
+        if summary.is_empty() {
+            return Err(KeyAiError::Provider(
+                "compaction produced an empty summary".to_string(),
+            ));
+        }
+
+        let freed_tokens_estimate =
+            estimate_tokens(prefix).saturating_sub(estimate_tokens(&[summary_message(&summary)]));
+        // The boundary rides in tool_args so reconstruction can keep the
+        // tail rows that predate this summary row in storage.
+        self.storage.append_message(
+            session_id,
+            "summary",
+            &summary,
+            None,
+            Some(&first_kept_row_id.to_string()),
+            None,
+        )?;
+        self.storage.touch_session(session_id, now_ts())?;
+        // Reset usage to the shrunken context's estimate until the next
+        // provider-reported usage arrives.
+        let mut new_active = vec![summary_message(&summary)];
+        new_active.extend_from_slice(tail);
+        let estimate = estimate_tokens(&build_request(&new_active));
+        *self.last_usage.lock().unwrap_or_else(|e| e.into_inner()) = Some((session_id, estimate));
+
+        let info = CompactionInfo {
+            messages_summarized,
+            freed_tokens_estimate,
+            kept_messages: tail.len(),
+            summary: summary.clone(),
+        };
+        on_event(AgentEvent::Compacted {
+            messages_summarized,
+            freed_tokens_estimate,
+            summary,
+        });
+        Ok(info)
     }
 }
 
@@ -463,6 +738,175 @@ fn cancelled() -> KeyAiError {
 /// Pure, for unit testing the retry decision.
 fn is_retryable(err: &KeyAiError) -> bool {
     matches!(err, KeyAiError::Provider(_))
+}
+
+/// Whether a provider error says the request exceeded the model's context
+/// window. Such errors trigger one compact-and-retry per turn. Pure, for
+/// unit testing.
+fn is_context_overflow(err: &KeyAiError) -> bool {
+    let KeyAiError::Provider(msg) = err else {
+        return false;
+    };
+    let msg = msg.to_ascii_lowercase();
+    [
+        "context length",
+        "maximum context",
+        "too many tokens",
+        "context_length_exceeded",
+        "context limit",
+    ]
+    .iter()
+    .any(|pattern| msg.contains(pattern))
+}
+
+/// The latest summary row's index and its keep-boundary (the first kept row
+/// id, stored in `tool_args`), if any. `None` boundary = legacy/manual rows:
+/// keep everything after the summary row.
+fn summary_boundary(rows: &[MessageRow]) -> Option<(usize, Option<i64>)> {
+    let s = rows.iter().rposition(|r| r.role == "summary")?;
+    let keep_from = rows[s]
+        .tool_args
+        .as_deref()
+        .and_then(|v| v.parse::<i64>().ok());
+    Some((s, keep_from))
+}
+
+/// The model-facing messages for a row slice: latest `summary` row (as a
+/// labeled user message) plus the kept rows — from its recorded boundary id
+/// on (the kept tail predates the summary row in storage), or simply the
+/// rows after it when no boundary was recorded. Without any summary, every
+/// convertible row.
+fn active_messages(rows: &[MessageRow]) -> Vec<ChatMessage> {
+    let Some((s, keep_from)) = summary_boundary(rows) else {
+        return rows.iter().filter_map(row_to_message).collect();
+    };
+    let mut out = vec![summary_message(&rows[s].content)];
+    match keep_from {
+        Some(k) => out.extend(
+            rows.iter()
+                .filter(|r| r.id >= k && r.role != "summary")
+                .filter_map(row_to_message),
+        ),
+        None => out.extend(rows[s + 1..].iter().filter_map(row_to_message)),
+    }
+    out
+}
+
+/// A persisted summary as a context message. `user` role keeps providers
+/// happy that reject mid-conversation system messages; the label marks it.
+fn summary_message(content: &str) -> ChatMessage {
+    ChatMessage::user(format!("[Conversation summary]\n{content}"))
+}
+
+/// Active messages paired with the first storage-row index each covers.
+/// The synthetic summary entry (when present) covers from row 0, so a tail
+/// starting after it folds the old summary into the new one. Mirrors
+/// [`active_messages`] exactly.
+fn compaction_entries(rows: &[MessageRow]) -> Vec<(usize, ChatMessage)> {
+    let Some((s, keep_from)) = summary_boundary(rows) else {
+        return rows
+            .iter()
+            .enumerate()
+            .filter_map(|(i, r)| row_to_message(r).map(|m| (i, m)))
+            .collect();
+    };
+    let mut entries = vec![(0, summary_message(&rows[s].content))];
+    let kept: Vec<(usize, &MessageRow)> = match keep_from {
+        Some(k) => rows
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.id >= k && r.role != "summary")
+            .collect(),
+        None => rows.iter().enumerate().skip(s + 1).collect(),
+    };
+    entries.extend(
+        kept.into_iter()
+            .filter_map(|(i, r)| row_to_message(r).map(|m| (i, m))),
+    );
+    entries
+}
+
+/// Choose where the kept recent tail starts: the EARLIEST user-message
+/// boundary whose suffix still fits ~[`KEEP_RECENT_FRACTION`] of the context
+/// limit (estimate) — i.e. the maximal recent suffix within budget — then
+/// clamped so the tail always contains at least [`MIN_KEEP_TURNS`] complete
+/// turns (the minimum wins when even two turns exceed the budget). Never
+/// splits a tool group: boundaries are user messages, so assistant
+/// tool-call messages and their results always stay together. `None` when
+/// nothing can be summarized. Pure, for unit testing.
+fn choose_tail_start(active: &[ChatMessage], context_limit: u32) -> Option<usize> {
+    let bounds: Vec<usize> = active
+        .iter()
+        .enumerate()
+        .filter(|(_, m)| m.role == "user")
+        .map(|(i, _)| i)
+        .collect();
+    if bounds.len() < MIN_KEEP_TURNS {
+        return None;
+    }
+    let keep_budget = (f64::from(context_limit.max(1)) * KEEP_RECENT_FRACTION) as u64;
+    // Grow the tail backwards while the next turn still fits the budget.
+    let mut k = bounds.len() - 1;
+    while k > 0 && estimate_tokens(&active[bounds[k - 1]..]) <= keep_budget {
+        k -= 1;
+    }
+    // The tail from bounds[k] holds bounds.len() - k complete turns.
+    let k = k.min(bounds.len() - MIN_KEEP_TURNS);
+    let split = bounds[k];
+    (split > 0).then_some(split)
+}
+
+/// Render messages for the summarization prompt: role + content, tool calls
+/// as name + capped args, tool results capped. Rendering caps only shrink
+/// the prompt — stored history is untouched.
+fn render_for_summary(msgs: &[ChatMessage]) -> String {
+    let mut out = String::new();
+    for m in msgs {
+        if m.role == "assistant" && m.tool_calls.is_some() {
+            if !m.content.is_empty() {
+                out.push_str(&format!(
+                    "[assistant] {}\n",
+                    truncate_chars(&m.content, RENDER_CONTENT_CAP)
+                ));
+            }
+            for c in m.tool_calls.as_deref().unwrap_or_default() {
+                out.push_str(&format!(
+                    "[assistant calls {}] {}\n",
+                    c.name,
+                    truncate_chars(&c.arguments, RENDER_ARGS_CAP)
+                ));
+            }
+        } else if m.role == "tool" {
+            out.push_str(&format!(
+                "[tool result {}] {}\n",
+                m.tool_call_id.as_deref().unwrap_or("?"),
+                truncate_chars(&m.content, RENDER_TOOL_CAP)
+            ));
+        } else {
+            out.push_str(&format!(
+                "[{}] {}\n",
+                m.role,
+                truncate_chars(&m.content, RENDER_CONTENT_CAP)
+            ));
+        }
+    }
+    out
+}
+
+/// Cap the summarization prompt itself so a huge prefix cannot overflow the
+/// summarizer's own context: keep the head (60%) and tail (40%) of the
+/// rendered text with an omission marker between. Char-safe.
+fn cap_rendered(text: &str, max_chars: usize) -> String {
+    let n = text.chars().count();
+    if n <= max_chars {
+        return text.to_string();
+    }
+    let head = max_chars * 3 / 5;
+    let tail = max_chars - head;
+    let mut out: String = text.chars().take(head).collect();
+    out.push_str("\n[…middle of the conversation omitted…]\n");
+    out.extend(text.chars().skip(n - tail));
+    out
 }
 
 /// A round that ended on the token limit with no content and no tool calls:
@@ -679,6 +1123,11 @@ mod tests {
         fail_with: Option<String>,
         /// Fail the first N calls with a transient provider error.
         fail_first: usize,
+        /// Message for the fail_first failures (default "transient failure").
+        fail_first_message: Option<String>,
+        /// Fail the first N *turn* calls (summarization calls exempt).
+        fail_first_turns: usize,
+        turn_calls: Mutex<usize>,
         calls_made: Mutex<usize>,
         base_max_tokens: u32,
         context_limit: u32,
@@ -695,6 +1144,9 @@ mod tests {
                 overrides: Arc::new(Mutex::new(Vec::new())),
                 fail_with: None,
                 fail_first: 0,
+                fail_first_message: None,
+                fail_first_turns: 0,
+                turn_calls: Mutex::new(0),
                 calls_made: Mutex::new(0),
                 base_max_tokens: 8192,
                 context_limit: 1_000_000,
@@ -721,8 +1173,26 @@ mod tests {
             if let Some(e) = &self.fail_with {
                 return Err(KeyAiError::Provider(e.clone()));
             }
+            let is_summary_call = messages
+                .first()
+                .is_some_and(|m| m.content.contains("You compress conversations"));
+            if !is_summary_call {
+                let mut turns = self.turn_calls.lock().unwrap();
+                *turns += 1;
+                if *turns <= self.fail_first_turns {
+                    let msg = self
+                        .fail_first_message
+                        .clone()
+                        .unwrap_or_else(|| "transient failure".into());
+                    return Err(KeyAiError::Provider(msg));
+                }
+            }
             if n <= self.fail_first {
-                return Err(KeyAiError::Provider("transient failure".into()));
+                let msg = self
+                    .fail_first_message
+                    .clone()
+                    .unwrap_or_else(|| "transient failure".into());
+                return Err(KeyAiError::Provider(msg));
             }
             let round = self.rounds.lock().unwrap().pop_front().unwrap_or_default();
             for event in round {
@@ -776,8 +1246,13 @@ mod tests {
     }
 
     fn harness(rounds: Vec<Vec<ProviderEvent>>, config: Config) -> Harness {
+        harness_with_limit(rounds, config, 1_000_000)
+    }
+
+    fn harness_with_limit(rounds: Vec<Vec<ProviderEvent>>, config: Config, limit: u32) -> Harness {
         let requests = Arc::new(Mutex::new(Vec::new()));
-        let provider = FakeProvider::new(rounds, requests.clone());
+        let mut provider = FakeProvider::new(rounds, requests.clone());
+        provider.context_limit = limit;
         let overrides = provider.overrides.clone();
         let storage = Storage::open_in_memory().unwrap();
         let session = storage.create_session("fake", "fake-model").unwrap();
@@ -1534,6 +2009,657 @@ mod tests {
         // Multibyte content counts chars, not bytes.
         let msgs = [ChatMessage::user("é".repeat(80))];
         assert_eq!(estimate_tokens(&msgs), 21);
+    }
+
+    // ---- compaction ----
+
+    /// Seed `turns` user/assistant pairs with `chars`-long payloads.
+    fn seed_turns(h: &Harness, turns: usize, chars: usize) {
+        for i in 0..turns {
+            h.agent
+                .storage()
+                .append_message(
+                    h.session,
+                    "user",
+                    &format!("q{i} {}", "x".repeat(chars)),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+            h.agent
+                .storage()
+                .append_message(
+                    h.session,
+                    "assistant",
+                    &format!("a{i} {}", "y".repeat(chars)),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn compact_command_detection() {
+        assert_eq!(parse_compact("/compact"), Some(String::new()));
+        assert_eq!(parse_compact("  /COMPACT  "), Some(String::new()));
+        assert_eq!(
+            parse_compact("/compact keep the API decisions"),
+            Some("keep the API decisions".to_string())
+        );
+        assert_eq!(parse_compact("/Compact\tfocus"), Some("focus".to_string()));
+        assert_eq!(parse_compact("/compactor"), None);
+        assert_eq!(parse_compact("please /compact"), None);
+        assert_eq!(parse_compact("hello"), None);
+        assert_eq!(parse_compact(""), None);
+    }
+
+    #[test]
+    fn autocompact_threshold_decision() {
+        // Fires at >= 80%, not below.
+        assert!(should_autocompact(800, 1000, 0.8));
+        assert!(should_autocompact(801, 1000, 0.8));
+        assert!(!should_autocompact(799, 1000, 0.8));
+        assert!(!should_autocompact(0, 1000, 0.8));
+        assert!(should_autocompact(1_000_000, 1_000_000, 0.8));
+        // Degenerate inputs never fire.
+        assert!(!should_autocompact(800, 0, 0.8));
+        assert!(!should_autocompact(800, 1000, f32::NAN));
+        assert!(!should_autocompact(800, 1000, 0.0));
+    }
+
+    #[test]
+    fn context_overflow_detection() {
+        for msg in [
+            "This model's maximum context length is 4000 tokens",
+            "context_length_exceeded",
+            "Request too large: too many tokens in the messages",
+            "input length exceeds the context limit",
+            "MAXIMUM CONTEXT reached",
+        ] {
+            assert!(
+                is_context_overflow(&KeyAiError::Provider(msg.to_string())),
+                "{msg}"
+            );
+        }
+        assert!(!is_context_overflow(&KeyAiError::Provider(
+            "rate limited".into()
+        )));
+        assert!(!is_context_overflow(&KeyAiError::Other(
+            "context length".into()
+        )));
+    }
+
+    #[test]
+    fn compact_summarizes_prefix_keeps_clean_tail_and_persists_summary() {
+        let mut config = Config::default();
+        config.app.autocompact = false; // manual path under test
+        let h = harness_with_limit(
+            vec![
+                vec![delta("- briefing of earlier turns"), done()],
+                vec![delta("ok"), done()],
+            ],
+            config,
+            4000,
+        );
+        // 6 turns of ~2000-char messages: only the last 2 fit the keep rules.
+        seed_turns(&h, 6, 2000);
+        let mut events = Vec::new();
+        let info = h
+            .agent
+            .compact(h.session, Some("key facts"), &mut |e| events.push(e))
+            .unwrap();
+        assert_eq!(info.messages_summarized, 8); // 4 older turns folded
+        assert_eq!(info.kept_messages, 4);
+        assert!(info.freed_tokens_estimate > 0);
+        assert_eq!(info.summary, "- briefing of earlier turns");
+        assert!(info.note().contains("summarized 8 earlier messages"));
+        assert!(matches!(
+            events.last().unwrap(),
+            AgentEvent::Compacted {
+                messages_summarized: 8,
+                ..
+            }
+        ));
+        // Full history retained in the DB; the summary row marks the point
+        // and records the first kept row id as its boundary.
+        let rows = h.agent.storage().load_messages(h.session).unwrap();
+        assert_eq!(rows.len(), 13);
+        let summary_row = rows.last().unwrap();
+        assert_eq!(summary_row.role, "summary");
+        assert_eq!(summary_row.content, "- briefing of earlier turns");
+        assert_eq!(summary_row.tool_args.as_deref(), Some("9")); // q4's row id
+                                                                 // Summarizer request: compression prompt + rendered prefix + focus,
+                                                                 // with the modest summary budget and no tool schemas.
+        {
+            let reqs = h.requests.lock().unwrap();
+            assert_eq!(reqs.len(), 1);
+            assert!(reqs[0][0].content.contains("You compress conversations"));
+            assert!(reqs[0][1].content.contains("[user] q0"));
+            assert!(reqs[0][1].content.contains("[assistant] a3"));
+            assert!(!reqs[0][1].content.contains("q4"), "tail not summarized");
+            assert!(reqs[0][1].content.contains("Emphasize: key facts"));
+        }
+        assert_eq!(*h.overrides.lock().unwrap(), vec![Some(SUMMARY_MAX_TOKENS)]);
+        // Usage reset to the shrunken context's estimate (well under the limit).
+        let recorded = *h.agent.last_usage.lock().unwrap_or_else(|e| e.into_inner());
+        assert!(recorded.is_some_and(|(sid, t)| sid == h.session && t > 0 && t < 4000));
+        // Next turn: system + summary + kept tail + new prompt only.
+        let (result, _) = events_of(&h, "next question");
+        assert_eq!(result.unwrap(), "ok");
+        let reqs = h.requests.lock().unwrap();
+        let req = &reqs[1];
+        assert_eq!(req.len(), 7);
+        assert_eq!(req[0].role, "system");
+        assert!(req[1].content.starts_with("[Conversation summary]"));
+        assert!(req[1].content.contains("- briefing of earlier turns"));
+        assert!(req.iter().any(|m| m.content.contains("q4")));
+        assert!(req.iter().any(|m| m.content.contains("a5")));
+        assert!(!req.iter().any(|m| m.content.contains("q0")));
+        assert_eq!(req.last().unwrap().content, "next question");
+    }
+
+    #[test]
+    fn compact_keeps_tool_groups_intact() {
+        let mut config = Config::default();
+        config.app.autocompact = false;
+        let h = harness_with_limit(
+            vec![vec![delta("- briefing"), done()], vec![delta("ok"), done()]],
+            config,
+            100, // tiny: only the minimum 2-turn tail is kept
+        );
+        // Turn 1 contains a complete tool exchange; turns 2-3 are plain.
+        let calls = vec![call("c1", "read_file", r#"{"path":"a.txt"}"#)];
+        h.agent
+            .storage()
+            .append_message(h.session, "user", "q0", None, None, None)
+            .unwrap();
+        h.agent
+            .storage()
+            .append_message(
+                h.session,
+                "assistant",
+                "",
+                Some("tool_calls"),
+                Some(&serde_json::to_string(&calls).unwrap()),
+                None,
+            )
+            .unwrap();
+        h.agent
+            .storage()
+            .append_message(
+                h.session,
+                "tool",
+                "",
+                Some("read_file"),
+                Some("c1"),
+                Some(&"42".repeat(200)),
+            )
+            .unwrap();
+        h.agent
+            .storage()
+            .append_message(h.session, "assistant", "a0", None, None, None)
+            .unwrap();
+        for i in 1..3 {
+            h.agent
+                .storage()
+                .append_message(h.session, "user", &format!("q{i}"), None, None, None)
+                .unwrap();
+            h.agent
+                .storage()
+                .append_message(h.session, "assistant", &format!("a{i}"), None, None, None)
+                .unwrap();
+        }
+        let info = h.agent.compact(h.session, None, &mut |_| {}).unwrap();
+        assert_eq!(info.messages_summarized, 4); // the whole tool turn
+        assert_eq!(info.kept_messages, 4);
+        // The summarizer saw the tool call and its result.
+        {
+            let reqs = h.requests.lock().unwrap();
+            assert!(reqs[0][1].content.contains("[assistant calls read_file]"));
+            assert!(reqs[0][1].content.contains("[tool result c1] 42"));
+        }
+        // The kept tail starts at a user boundary; no split tool group.
+        let (result, _) = events_of(&h, "next");
+        assert_eq!(result.unwrap(), "ok");
+        let reqs = h.requests.lock().unwrap();
+        let req = &reqs[1];
+        assert!(req[1].content.starts_with("[Conversation summary]"));
+        assert_eq!(req[2].role, "user");
+        assert!(req[2].content.contains("q1"));
+        assert!(req.iter().all(|m| m.role != "tool"));
+        assert!(req.iter().all(|m| m.tool_calls.is_none()));
+    }
+
+    #[test]
+    fn recompaction_folds_the_previous_summary() {
+        let mut config = Config::default();
+        config.app.autocompact = false;
+        let h = harness_with_limit(
+            vec![
+                vec![delta("- first briefing"), done()],
+                vec![delta("- second briefing"), done()],
+                vec![delta("ok"), done()],
+            ],
+            config,
+            4000,
+        );
+        seed_turns(&h, 6, 2000);
+        let info1 = h.agent.compact(h.session, None, &mut |_| {}).unwrap();
+        assert_eq!(info1.messages_summarized, 8);
+        // Two more turns arrive after the compaction point.
+        for i in 6..8 {
+            h.agent
+                .storage()
+                .append_message(
+                    h.session,
+                    "user",
+                    &format!("q{i} {}", "x".repeat(2000)),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+            h.agent
+                .storage()
+                .append_message(
+                    h.session,
+                    "assistant",
+                    &format!("a{i} {}", "y".repeat(2000)),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+        let info2 = h.agent.compact(h.session, None, &mut |_| {}).unwrap();
+        // 12 original rows + the first summary row fold into the second.
+        assert_eq!(info2.messages_summarized, 13);
+        assert_eq!(info2.kept_messages, 4);
+        assert_eq!(info2.summary, "- second briefing");
+        let rows = h.agent.storage().load_messages(h.session).unwrap();
+        assert_eq!(rows.len(), 18); // nothing deleted
+        assert_eq!(rows.iter().filter(|r| r.role == "summary").count(), 2);
+        // The second summarizer saw the first briefing plus q4..a5.
+        {
+            let reqs = h.requests.lock().unwrap();
+            assert!(reqs[1][1].content.contains("[Conversation summary]"));
+            assert!(reqs[1][1].content.contains("- first briefing"));
+            assert!(reqs[1][1].content.contains("q4"));
+            assert!(!reqs[1][1].content.contains("q6"));
+        }
+        // Only the LATEST summary + the newest tail reach the model.
+        let (result, _) = events_of(&h, "next");
+        assert_eq!(result.unwrap(), "ok");
+        let reqs = h.requests.lock().unwrap();
+        let req = &reqs[2];
+        assert_eq!(req.len(), 7);
+        assert!(req[1].content.contains("- second briefing"));
+        assert!(!req[1].content.contains("- first briefing"));
+        assert!(req.iter().any(|m| m.content.contains("q6")));
+        assert!(!req.iter().any(|m| m.content.contains("q4")));
+    }
+
+    #[test]
+    fn compact_nothing_to_summarize_is_a_noop() {
+        let h = harness(vec![], Config::default());
+        seed_turns(&h, 1, 10);
+        let mut events = Vec::new();
+        let info = h
+            .agent
+            .compact(h.session, None, &mut |e| events.push(e))
+            .unwrap();
+        assert_eq!(info.messages_summarized, 0);
+        assert!(info.summary.is_empty());
+        assert!(info.note().contains("Nothing to compact"));
+        assert!(events.is_empty());
+        assert!(h.requests.lock().unwrap().is_empty(), "no provider call");
+        let rows = h.agent.storage().load_messages(h.session).unwrap();
+        assert!(rows.iter().all(|r| r.role != "summary"));
+        // Empty session too.
+        let empty = h.agent.storage().create_session("fake", "m").unwrap();
+        let info = h.agent.compact(empty, None, &mut |_| {}).unwrap();
+        assert_eq!(info, CompactionInfo::default());
+    }
+
+    #[test]
+    fn autocompact_fires_at_80_percent_before_the_turn() {
+        // limit 4000 * 0.8 = 3200; 8 turns of ~2000-char messages exceed it.
+        let h = harness_with_limit(
+            vec![
+                vec![delta("- auto briefing"), done()],
+                vec![delta("ok"), done()],
+            ],
+            Config::default(),
+            4000,
+        );
+        seed_turns(&h, 8, 2000);
+        let (result, events) = events_of(&h, "next question");
+        assert_eq!(result.unwrap(), "ok");
+        // Compaction happened before any answer delta.
+        let compacted_pos = events
+            .iter()
+            .position(|e| matches!(e, AgentEvent::Compacted { .. }))
+            .expect("autocompact fired");
+        let delta_pos = events
+            .iter()
+            .position(|e| matches!(e, AgentEvent::AssistantDelta(_)))
+            .unwrap();
+        assert!(compacted_pos < delta_pos);
+        let rows = h.agent.storage().load_messages(h.session).unwrap();
+        assert!(rows.iter().any(|r| r.role == "summary"));
+        let reqs = h.requests.lock().unwrap();
+        assert_eq!(reqs.len(), 2);
+        assert!(reqs[0][0].content.contains("You compress conversations"));
+        // The turn request carries summary + tail + the new prompt.
+        assert!(reqs[1][1].content.starts_with("[Conversation summary]"));
+        assert_eq!(reqs[1].last().unwrap().content, "next question");
+        assert!(!reqs[1].iter().any(|m| m.content.contains("q0")));
+    }
+
+    #[test]
+    fn autocompact_stays_off_below_threshold_and_when_disabled() {
+        // ~700 estimated tokens < 3200 trigger: no compaction.
+        let h = harness_with_limit(vec![vec![delta("ok"), done()]], Config::default(), 4000);
+        seed_turns(&h, 1, 100);
+        let (_, events) = events_of(&h, "hi");
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Compacted { .. })));
+        assert!(h
+            .agent
+            .storage()
+            .load_messages(h.session)
+            .unwrap()
+            .iter()
+            .all(|r| r.role != "summary"));
+        assert_eq!(h.requests.lock().unwrap().len(), 1);
+
+        // Disabled: even a huge history does not compact.
+        let mut config = Config::default();
+        config.app.autocompact = false;
+        let h = harness_with_limit(vec![vec![delta("ok"), done()]], config, 4000);
+        seed_turns(&h, 8, 2000);
+        let (_, events) = events_of(&h, "hi");
+        assert!(!events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Compacted { .. })));
+        assert_eq!(h.requests.lock().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn context_overflow_compacts_and_retries() {
+        let mut config = Config::default();
+        config.app.autocompact = false; // isolate the overflow path
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let mut fake = FakeProvider::new(
+            vec![
+                vec![delta("- overflow briefing"), done()],
+                vec![delta("ok"), done()],
+            ],
+            requests.clone(),
+        );
+        fake.context_limit = 4000;
+        fake.fail_first = 1;
+        fake.fail_first_message = Some("This model's maximum context length is 4000 tokens".into());
+        let storage = Storage::open_in_memory().unwrap();
+        let session = storage.create_session("fake", "m").unwrap();
+        let agent = Agent::new(
+            Box::new(fake),
+            config,
+            storage,
+            Arc::new(InMemoryStore::new()),
+        )
+        .unwrap();
+        for i in 0..4 {
+            agent
+                .storage()
+                .append_message(
+                    session,
+                    "user",
+                    &format!("q{i} {}", "x".repeat(2000)),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+            agent
+                .storage()
+                .append_message(
+                    session,
+                    "assistant",
+                    &format!("a{i} {}", "y".repeat(2000)),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+        let mut events = Vec::new();
+        let text = agent
+            .run_turn(session, "next", &mut |e| events.push(e))
+            .unwrap();
+        assert_eq!(text, "ok");
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Compacted { .. })));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, AgentEvent::Retry { attempt: 1, .. })));
+        let reqs = requests.lock().unwrap();
+        assert_eq!(reqs.len(), 3); // failed turn, summary call, compacted retry
+        assert!(reqs[1][0].content.contains("You compress conversations"));
+        assert!(reqs[2][1].content.starts_with("[Conversation summary]"));
+        assert!(!reqs[2].iter().any(|m| m.content.contains("q0")));
+    }
+
+    #[test]
+    fn overflow_compaction_happens_once_per_turn() {
+        let mut config = Config::default();
+        config.app.autocompact = false;
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let mut fake = FakeProvider::new(
+            vec![vec![delta("- briefing"), done()], vec![delta("ok"), done()]],
+            requests.clone(),
+        );
+        fake.context_limit = 4000;
+        fake.fail_first_turns = 2; // turn attempts 1 AND 2 overflow
+        fake.fail_first_message = Some("maximum context length exceeded".into());
+        let storage = Storage::open_in_memory().unwrap();
+        let session = storage.create_session("fake", "m").unwrap();
+        let agent = Agent::new(
+            Box::new(fake),
+            config,
+            storage,
+            Arc::new(InMemoryStore::new()),
+        )
+        .unwrap();
+        seed_turns_on(&agent, session, 4, 2000);
+        let mut events = Vec::new();
+        let text = agent
+            .run_turn(session, "next", &mut |e| events.push(e))
+            .unwrap();
+        assert_eq!(text, "ok");
+        // Exactly one Compacted; retries numbered 1 (overflow) and 2 (normal).
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, AgentEvent::Compacted { .. }))
+                .count(),
+            1
+        );
+        let retries: Vec<u32> = events
+            .iter()
+            .filter_map(|e| match e {
+                AgentEvent::Retry { attempt, .. } => Some(*attempt),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(retries, vec![1, 2]);
+        assert_eq!(requests.lock().unwrap().len(), 4);
+        assert_eq!(
+            agent
+                .storage()
+                .load_messages(session)
+                .unwrap()
+                .iter()
+                .filter(|r| r.role == "summary")
+                .count(),
+            1
+        );
+    }
+
+    /// seed_turns for a bare agent/session (no Harness).
+    fn seed_turns_on(agent: &Agent, session: i64, turns: usize, chars: usize) {
+        for i in 0..turns {
+            agent
+                .storage()
+                .append_message(
+                    session,
+                    "user",
+                    &format!("q{i} {}", "x".repeat(chars)),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+            agent
+                .storage()
+                .append_message(
+                    session,
+                    "assistant",
+                    &format!("a{i} {}", "y".repeat(chars)),
+                    None,
+                    None,
+                    None,
+                )
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn summary_reconstruction_uses_latest_summary_only() {
+        let h = harness(vec![], Config::default());
+        let s = h.agent.storage();
+        s.append_message(h.session, "user", "old1", None, None, None)
+            .unwrap();
+        s.append_message(h.session, "assistant", "old2", None, None, None)
+            .unwrap();
+        s.append_message(h.session, "summary", "FIRST SUMMARY", None, None, None)
+            .unwrap();
+        s.append_message(h.session, "user", "mid", None, None, None)
+            .unwrap();
+        s.append_message(h.session, "summary", "SECOND SUMMARY", None, None, None)
+            .unwrap();
+        s.append_message(h.session, "user", "new", None, None, None)
+            .unwrap();
+        // Orphan tool row in the kept tail: sanitize must still drop it.
+        s.append_message(h.session, "tool", "", Some("t"), Some("cx"), Some("data"))
+            .unwrap();
+        s.append_message(h.session, "assistant", "new-a", None, None, None)
+            .unwrap();
+        let rows = s.load_messages(h.session).unwrap();
+        let request = build_request(&active_messages(&rows));
+        assert_eq!(request.len(), 4); // system + summary + user + assistant
+        assert!(request[1].content.contains("SECOND SUMMARY"));
+        assert!(!request.iter().any(|m| m.content.contains("FIRST")));
+        assert!(!request.iter().any(|m| m.content.contains("old1")));
+        assert!(!request.iter().any(|m| m.content.contains("mid")));
+        assert!(request.iter().all(|m| m.role != "tool"));
+        assert_eq!(request.last().unwrap().content, "new-a");
+    }
+
+    #[test]
+    fn tail_start_boundaries_budget_and_minimum_turns() {
+        let plain = |s: &str| ChatMessage::user(s.to_string());
+        let answer = |s: &str| ChatMessage::assistant(s.to_string());
+        // 3 small turns, huge budget: everything fits -> nothing to compact.
+        let active = vec![
+            plain("u0"),
+            answer("a0"),
+            plain("u1"),
+            answer("a1"),
+            plain("u2"),
+            answer("a2"),
+        ];
+        assert_eq!(choose_tail_start(&active, 1_000_000), None);
+        // Tiny budget: the 2-turn minimum wins; tail starts at a user boundary.
+        let split = choose_tail_start(&active, 1).unwrap();
+        assert_eq!(split, 2);
+        assert_eq!(active[split].role, "user");
+        // Fewer than 2 turns: never compact.
+        assert_eq!(choose_tail_start(&active[..2], 1_000_000), None);
+        assert_eq!(choose_tail_start(&[], 1000), None);
+        // Budget grows the tail: 4 small turns, budget fits 3 of them.
+        let active = vec![
+            plain("u0"),
+            answer("a0"),
+            plain("u1"),
+            answer("a1"),
+            plain("u2"),
+            answer("a2"),
+            plain("u3"),
+            answer("a3"),
+        ];
+        // Each message ~1-2 tokens; limit 24 -> budget 6 fits ~3 turns.
+        let split = choose_tail_start(&active, 24).unwrap();
+        assert_eq!(active[split].role, "user");
+        assert!(
+            split <= 4,
+            "tail keeps at least 2 turns, grew within budget"
+        );
+        // A huge older turn is summarized even when recent turns are small.
+        let active = vec![
+            plain("u0"),
+            answer(&"x".repeat(10_000)),
+            plain("u1"),
+            answer("a1"),
+            plain("u2"),
+            answer("a2"),
+        ];
+        let split = choose_tail_start(&active, 400).unwrap();
+        assert_eq!(split, 2); // tail = u1..a2; prefix includes the huge answer
+                              // Tool groups are never split: the boundary is always a user message.
+        let active = vec![
+            plain("u0"),
+            ChatMessage::assistant_with_calls("", vec![call("c1", "t", "{}")]),
+            ChatMessage::tool_result("c1", "r"),
+            answer("a0"),
+            plain("u1"),
+            answer("a1"),
+            plain("u2"),
+            answer("a2"),
+        ];
+        let split = choose_tail_start(&active, 1).unwrap();
+        assert_eq!(active[split].role, "user");
+        assert!(split >= 4, "the whole tool turn stays in the prefix");
+    }
+
+    #[test]
+    fn summarization_rendering_caps_and_focus() {
+        let msgs = [
+            ChatMessage::user("u".repeat(20_000)),
+            ChatMessage::assistant_with_calls("", vec![call("c1", "web_fetch", &"a".repeat(5000))]),
+            ChatMessage::tool_result("c1", "t".repeat(20_000)),
+        ];
+        let rendered = render_for_summary(&msgs);
+        assert!(rendered.contains("[user]"));
+        assert!(rendered.contains("[assistant calls web_fetch]"));
+        assert!(rendered.contains("[tool result c1]"));
+        // Per-message caps applied (cap + ellipsis char).
+        assert!(
+            rendered.chars().count() < RENDER_CONTENT_CAP + RENDER_ARGS_CAP + RENDER_TOOL_CAP + 200
+        );
+        // Whole-prompt cap keeps head and tail with an omission marker.
+        let long = "z".repeat(10_000);
+        let capped = cap_rendered(&long, 1000);
+        assert!(capped.contains("omitted"));
+        assert!(capped.chars().count() < 1100);
+        assert!(capped.starts_with("zzz"));
+        assert!(capped.ends_with("zzz"));
+        assert_eq!(cap_rendered("short", 1000), "short");
     }
 
     #[test]

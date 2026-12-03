@@ -354,6 +354,137 @@ fn cancel_stops_the_turn_and_the_next_turn_runs_clean() {
 }
 
 #[test]
+fn compact_request_bridges_divider_and_keeps_history() {
+    // Tiny context limit so three short turns already overflow the keep
+    // budget; the manual Compact request folds the oldest turn away.
+    let server = MockServer::start(vec![
+        MockReply::sse(sse_text(&["one"])),
+        MockReply::sse(sse_text(&["two"])),
+        MockReply::sse(sse_text(&["three"])),
+        MockReply::sse(sse_text(&["- worker briefing"])),
+    ]);
+    let mut config = quiet_tools();
+    config.app.autocompact = false; // manual path under test
+    let mut spec = spec(&server.base_url(), config);
+    spec.profile.context_limit = 12; // keep budget 3 tokens: oldest turn folds
+    let (tx, rx, handle) = spawn(spec);
+    let session_id = match wait_for(&rx, |e| matches!(e, WorkerEvent::SessionCreated { .. })) {
+        WorkerEvent::SessionCreated { session_id } => session_id,
+        _ => unreachable!(),
+    };
+    for (turn, prompt) in [(1, "q0"), (2, "q1"), (3, "q2")] {
+        tx.send(WorkerRequest::RunTurn {
+            turn,
+            session_id,
+            prompt: prompt.to_string(),
+        })
+        .unwrap();
+        wait_for(
+            &rx,
+            |e| matches!(e, WorkerEvent::TurnEnded { turn: t, .. } if *t == turn),
+        );
+    }
+    tx.send(WorkerRequest::Compact {
+        turn: 4,
+        session_id,
+        focus: Some("keep facts".to_string()),
+    })
+    .unwrap();
+    match wait_for(&rx, |e| {
+        matches!(
+            e,
+            WorkerEvent::Agent {
+                event: keyai::AgentEvent::Compacted { .. },
+                ..
+            }
+        )
+    }) {
+        WorkerEvent::Agent {
+            turn,
+            event:
+                keyai::AgentEvent::Compacted {
+                    messages_summarized,
+                    summary,
+                    ..
+                },
+        } => {
+            assert_eq!(turn, 4);
+            assert_eq!(messages_summarized, 2); // the oldest turn
+            assert_eq!(summary, "- worker briefing");
+        }
+        _ => unreachable!(),
+    }
+    match wait_for(&rx, |e| matches!(e, WorkerEvent::TurnEnded { turn: 4, .. })) {
+        WorkerEvent::TurnEnded { error, .. } => assert!(error.is_none(), "{error:?}"),
+        _ => unreachable!(),
+    }
+    // History keeps every row plus the summary; the summarizer saw the focus.
+    tx.send(WorkerRequest::LoadSession { session_id }).unwrap();
+    match wait_for(&rx, |e| matches!(e, WorkerEvent::SessionLoaded { .. })) {
+        WorkerEvent::SessionLoaded { rows, .. } => {
+            assert_eq!(rows.len(), 7);
+            assert_eq!(rows.last().unwrap().role, "summary");
+            assert_eq!(rows[0].content, "q0");
+        }
+        _ => unreachable!(),
+    }
+    let requests = server.finish();
+    assert_eq!(requests.len(), 4);
+    let summary_body = requests[3].json_body();
+    assert_eq!(summary_body["max_tokens"], 3000);
+    assert!(summary_body.get("tools").is_none());
+    let messages = summary_body["messages"].as_array().unwrap();
+    assert!(messages[0]["content"]
+        .as_str()
+        .unwrap()
+        .contains("You compress conversations"));
+    assert!(messages[1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("Emphasize: keep facts"));
+    tx.send(WorkerRequest::Shutdown).unwrap();
+    handle.join().unwrap();
+}
+
+#[test]
+fn compact_with_nothing_to_fold_emits_a_note() {
+    let server = MockServer::start(vec![]);
+    let (tx, rx, handle) = spawn(spec(&server.base_url(), quiet_tools()));
+    let session_id = match wait_for(&rx, |e| matches!(e, WorkerEvent::SessionCreated { .. })) {
+        WorkerEvent::SessionCreated { session_id } => session_id,
+        _ => unreachable!(),
+    };
+    tx.send(WorkerRequest::Compact {
+        turn: 1,
+        session_id,
+        focus: None,
+    })
+    .unwrap();
+    match wait_for(&rx, |e| {
+        matches!(
+            e,
+            WorkerEvent::Agent {
+                event: keyai::AgentEvent::Note(_),
+                ..
+            }
+        )
+    }) {
+        WorkerEvent::Agent {
+            event: keyai::AgentEvent::Note(text),
+            ..
+        } => assert!(text.contains("Nothing to compact"), "{text}"),
+        _ => unreachable!(),
+    }
+    match wait_for(&rx, |e| matches!(e, WorkerEvent::TurnEnded { .. })) {
+        WorkerEvent::TurnEnded { error, .. } => assert!(error.is_none(), "{error:?}"),
+        _ => unreachable!(),
+    }
+    assert!(server.finish().is_empty(), "no provider call");
+    tx.send(WorkerRequest::Shutdown).unwrap();
+    handle.join().unwrap();
+}
+
+#[test]
 fn storage_failure_is_reported_not_panicked() {
     let mut spec = spec("http://127.0.0.1:1/v1", quiet_tools());
     // A directory where the db file should be: open() must fail gracefully.

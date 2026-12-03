@@ -53,6 +53,12 @@ pub struct AppConfig {
     pub backend: String,
     pub window_width: f32,
     pub window_height: f32,
+    /// Automatically compact the conversation when prompt usage reaches
+    /// `compact_threshold` of the provider's `context_limit`. Manual
+    /// `/compact` works regardless of this flag.
+    pub autocompact: bool,
+    /// Fraction of `context_limit` (0.0–1.0] that triggers autocompact.
+    pub compact_threshold: f32,
 }
 
 impl Default for AppConfig {
@@ -65,6 +71,8 @@ impl Default for AppConfig {
             backend: "x11".to_string(),
             window_width: 760.0,
             window_height: 520.0,
+            autocompact: true,
+            compact_threshold: 0.8,
         }
     }
 }
@@ -312,6 +320,11 @@ impl Config {
                 self.active_provider
             )));
         }
+        if !(self.app.compact_threshold > 0.0 && self.app.compact_threshold <= 1.0) {
+            return Err(KeyAiError::Config(
+                "app.compact_threshold must be in (0.0, 1.0] (e.g. 0.8 = 80%)".to_string(),
+            ));
+        }
         for (id, profile) in &self.providers {
             if profile.context_limit == 0 {
                 return Err(KeyAiError::Config(format!(
@@ -531,6 +544,26 @@ mod tests {
         let text = toml::to_string_pretty(&config).unwrap();
         let parsed: Config = toml::from_str(&text).unwrap();
         assert_eq!(parsed.providers["openrouter"].context_limit, 4000);
+    }
+
+    #[test]
+    fn autocompact_defaults_and_threshold_validation() {
+        let config = Config::default();
+        assert!(config.app.autocompact);
+        assert_eq!(config.app.compact_threshold, 0.8);
+        config.validate().unwrap();
+        for bad in [0.0, -0.1, 1.5, f32::NAN] {
+            let mut config = Config::default();
+            config.app.compact_threshold = bad;
+            assert!(config.validate().is_err(), "threshold {bad}");
+        }
+        let mut config = Config::default();
+        config.app.compact_threshold = 1.0;
+        config.validate().unwrap();
+        // Partial TOML fills the defaults.
+        let parsed: Config = toml::from_str("version = 1\n").unwrap();
+        assert!(parsed.app.autocompact);
+        assert_eq!(parsed.app.compact_threshold, 0.8);
     }
 
     #[test]

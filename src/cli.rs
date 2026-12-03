@@ -34,6 +34,11 @@ pub struct Cli {
     #[arg(long, value_name = "ID")]
     pub provider: Option<String>,
 
+    /// With --ask: continue the most recent session instead of starting a
+    /// new one. Implied when the prompt is `/compact`.
+    #[arg(long = "continue")]
+    pub continue_session: bool,
+
     /// Store an API key read from STDIN in the OS keyring (headless).
     /// The argument is a provider id (account `provider:<id>`) or a raw
     /// keyring account containing ':' (e.g. `tool:web_search:brave`).
@@ -120,6 +125,15 @@ mod tests {
         let cli = Cli::try_parse_from(["keyai", "--set-key", "alibaba-token-plan"]).unwrap();
         assert_eq!(cli.set_key.as_deref(), Some("alibaba-token-plan"));
         assert!(cli.ask.is_none() && !cli.toggle);
+    }
+
+    #[test]
+    fn continue_flag_parses() {
+        let cli = Cli::try_parse_from(["keyai", "--ask", "hi", "--continue"]).unwrap();
+        assert!(cli.continue_session);
+        assert_eq!(cli.ask.as_deref(), Some("hi"));
+        let cli = Cli::try_parse_from(["keyai", "--ask", "hi"]).unwrap();
+        assert!(!cli.continue_session);
     }
 
     #[test]

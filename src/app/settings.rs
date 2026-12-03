@@ -794,6 +794,29 @@ fn general_tab(ui: &mut egui::Ui, st: &mut SettingsState, theme: Theme) {
                 .color(theme.muted()),
         );
     });
+    ui.checkbox(&mut app_cfg.autocompact, "Autocompact long conversations");
+    ui.horizontal(|ui| {
+        ui.label("Compact threshold");
+        ui.add_enabled(
+            app_cfg.autocompact,
+            egui::DragValue::new(&mut app_cfg.compact_threshold)
+                .range(0.5..=0.95)
+                .speed(0.01),
+        );
+        ui.label(
+            RichText::new("fraction of the context limit that triggers compaction (0.8 = 80%)")
+                .small()
+                .color(theme.muted()),
+        );
+    });
+    ui.label(
+        RichText::new(
+            "Type /compact in the prompt to compact manually (optionally /compact <focus>). \
+             Compaction shrinks the model context; the full history stays in the database.",
+        )
+        .small()
+        .color(theme.muted()),
+    );
     ui.checkbox(&mut app_cfg.native_decorations, "Native window decorations");
     ui.horizontal(|ui| {
         ui.label("Backend");
