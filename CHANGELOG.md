@@ -25,8 +25,22 @@ Initial public release.
 - **Streaming provider**: OpenAI-compatible chat completions over SSE with
   cancellation, one network/5xx retry, tool-less retry on tool-related 400,
   friendly auth errors, `GET /models` listing.
-- **Agent loop**: up to 6 tool rounds per turn, 20-message history window,
-  sanitized/truncated tool payloads, injection-aware system prompt.
+- **Agent loop**: up to 6 tool rounds per turn, **full history retention**
+  (no message-count window, tool payloads sent verbatim), sanitized tool
+  exchanges, injection-aware system prompt, 3-attempt provider retries with
+  adaptive token-budget bumps.
+- **Large context**: per-provider `context_limit` (default **1 000 000
+  tokens**, Settings → Providers) — match it to your model's window.
+  Provider `usage.prompt_tokens` is captured from stream-end usage chunks
+  (`ProviderEvent::Usage`) with a chars/4 estimate fallback.
+- **Conversation compaction**: manual **`/compact [focus]`** (GUI prompt and
+  headless `--ask`) and **autocompact at 80%** of the context limit
+  (`app.autocompact`, `app.compact_threshold`). Older complete turns are
+  summarized into a persisted `summary` row (keep-boundary in `tool_args`);
+  requests carry the latest summary + a clean recent tail (≥2 turns, ~25%
+  of the limit, tool groups never split). The full history stays in the
+  database; the chat shows a collapsible compaction divider.
+  Context-length-exceeded provider errors trigger one compact-and-retry.
 - **Tools** (read-only, configurable): `web_search` (keyless
   Bing/DuckDuckGo/Mojeek chain; Brave/Tavily keyed; self-hosted SearXNG),
   `web_fetch` (scrapes a page into readable main text via `scraper`;
@@ -46,6 +60,7 @@ Initial public release.
 - **Single instance**: Unix-socket guard; second invocations forward
   `--toggle` / `--show` / `--quit` to the running popup.
 - **Headless CLI**: `keyai --ask "…"` streams answers to stdout;
+  `--continue` chains the most recent session (implied by `/compact`);
   `--set-key ID` stores a piped API key in the OS keyring (never echoed);
   `--provider`, `--config`, `--verbose`, `--purge`.
 - **Packaging**: user-local installer (`packaging/install-linux.sh`,

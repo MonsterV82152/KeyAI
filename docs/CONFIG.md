@@ -37,6 +37,8 @@ native_decorations = false     # true = OS title bar instead of the borderless p
 backend = "x11"                # "x11" | "wayland" — see note below
 window_width = 760.0           # pixels
 window_height = 520.0          # pixels
+autocompact = true             # compact automatically at the threshold below
+compact_threshold = 0.8        # fraction of context_limit (0.0–1.0]; 0.8 = 80%
 
 [providers.openrouter]         # one table per provider; the key is its id
 preset = "openrouter"          # preset id (see docs/PROVIDERS.md)
@@ -44,6 +46,8 @@ base_url = "https://openrouter.ai/api/v1"
 model = "anthropic/claude-haiku-5.5"
 temperature = 0.2              # 0.0–2.0 in the UI
 max_tokens = 8192              # per response (reasoning models need headroom)
+context_limit = 1000000        # model's TOTAL context window (tokens) — match
+                               # your model; drives autocompact & keep-tail size
 supports_tools = true          # false = never send tool schemas
 api_key_env = "OPENROUTER_API_KEY"  # env var checked first (optional)
 # api_key = "sk-..."           # insecure plaintext fallback; omit unless you
@@ -85,6 +89,17 @@ max_bytes = 262144             # 256 KiB cap per read
   app uses a private in-memory SQLite database, nothing touches disk, and
   `--purge` reports there is nothing to purge.
 - **`theme`** — applies immediately.
+- **`autocompact`** — when `true` (default), KeyAI checks prompt usage before
+  every turn and compacts the conversation once usage reaches
+  `compact_threshold` of the active provider's `context_limit`. Manual
+  `/compact` (type it as the prompt, optionally `/compact <focus>`) works
+  regardless of this flag. Compaction summarizes older complete turns into
+  a persisted `summary` row and keeps a clean recent tail (at least the last
+  two turns); the full history stays in the database and the chat UI.
+- **`compact_threshold`** — fraction of `context_limit` that triggers
+  autocompact, in `(0.0, 1.0]`; default `0.8` (80%). Also editable in
+  Settings → General. A context-length-exceeded provider error triggers a
+  one-time compact-and-retry regardless of the threshold.
 - **`backend`** — `x11` (default) removes `WAYLAND_DISPLAY`/`WAYLAND_SOCKET`
   before creating the window, so on Wayland sessions KeyAI runs through
   **XWayland**. This is required for hide/show: winit 0.30 ignores
@@ -104,6 +119,13 @@ max_bytes = 262144             # 256 KiB cap per read
   `KEYAI_API_KEY` (active provider only) → keyring → `api_key`.
 - `preset` is informational after creation (it drives UI defaults); unknown
   presets behave like `custom`.
+- **`context_limit`** — the model's total context window in tokens (default
+  `1000000`). KeyAI sends the full sanitized history and full tool results;
+  this value sizes the autocompact trigger and the compaction keep-tail
+  (~25% of the limit). **Set it to your model's real limit** (e.g. `128000`
+  for a 128K model, `8192` for a small local model) — an inflated value
+  delays compaction until the provider itself rejects the request (KeyAI
+  then compacts and retries once). Must be greater than 0.
 
 ### `[tools.*]` details
 
@@ -169,7 +191,9 @@ provider = "auto"
 
 - `version` must be `1`;
 - `active_provider` must name an existing `[providers.<id>]`;
-- every `base_url` must pass the URL policy above.
+- every `base_url` must pass the URL policy above;
+- every `context_limit` must be greater than 0;
+- `app.compact_threshold` must be in `(0.0, 1.0]`.
 
 Errors name the file/provider and exit non-zero (GUI: shown in the settings
 error banner) rather than silently falling back.

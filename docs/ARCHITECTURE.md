@@ -55,15 +55,20 @@ pub trait ChatProvider: Send {
         &self,
         messages: &[ChatMessage],
         tools: &[serde_json::Value],          // OpenAI function envelopes
+        max_tokens: Option<u32>,              // per-attempt budget override
         cancel: &Arc<AtomicBool>,
         on_event: &mut dyn FnMut(ProviderEvent),
     ) -> Result<()>;
+    fn max_tokens(&self) -> u32;              // profile completion budget
+    fn context_limit(&self) -> u32;           // model context window (tokens)
     fn list_models(&self) -> Result<Vec<String>>;
 }
 ```
 
 `ProviderEvent` is the incremental stream vocabulary: `ContentDelta(String)`,
-`ToolCalls(Vec<ToolCall>)` (complete, accumulated), `Done`, `Error(String)`.
+`ToolCalls(Vec<ToolCall>)` (complete, accumulated), `Done { finish_reason }`,
+`Usage { prompt_tokens, total_tokens }` (stream-end usage chunk, emitted at
+most once — parsed even when `choices` is empty), `Error(String)`.
 `ChatMessage`/`ToolCall` convert to the OpenAI wire shape via `to_wire()`.
 The only implementation today is `openai::OpenAiProvider` (all presets speak
 that dialect); `build_provider(profile, api_key)` is the factory.
@@ -107,34 +112,84 @@ config precedence. Secrets never appear in logs or `Debug` output.
 ## Events and the agent loop
 
 `AgentEvent` (agent.rs) is what the UI/CLI consumes: `AssistantDelta`,
-`ToolStarted { name, summary }`, `ToolFinished { name, summary, ok }`,
-`Done { full_text }`, `Error`.
+`ToolStarted { name, summary, args }`, `ToolFinished { name, summary, ok,
+result }`, `Done { full_text }`, `Retry { attempt, reason }`, `Error`,
+`Compacted { messages_summarized, freed_tokens_estimate, summary }`, and
+`Note` (a system note for the transcript).
 
 `Agent::run_turn(session_id, prompt, on_event)`:
 
-1. Persist the user message; set the session title from the first prompt.
-2. Build the request: system prompt (date injected, tool outputs declared
-   untrusted) + last **20** history messages, sanitized so assistant
-   tool-call messages only appear with complete tool results; tool payloads
-   truncated to **4000** chars (**16000** for `web_fetch` results, so full
-   page text actually reaches the model).
-3. Stream one provider round. On tool calls: persist the call message,
+1. **Autocompact gate** (before persisting the new prompt): current usage =
+   the provider-reported `prompt_tokens` from this session's last round
+   (plus the new prompt's estimate), or a chars/4 estimate of the assembled
+   request when no usage is known. At `app.compact_threshold` (default 80%)
+   of the provider's `context_limit`, run compaction first.
+2. Persist the user message; set the session title from the first prompt.
+3. Build the request: system prompt (date injected, tool outputs declared
+   untrusted) + the **full** active history, sanitized so assistant
+   tool-call messages only appear with complete tool results. Tool payloads
+   are sent **verbatim** — no message-count window, no request-time
+   truncation (only UI traces are capped at 20 000 chars). Context growth
+   is managed by compaction, not trimming.
+4. Stream one provider round. On tool calls: persist the call message,
    execute each call (failures become `{"error": …}` results so the model
     can react), persist results, loop — at most **6** rounds
-   (`MAX_TOOL_ROUNDS`).
-4. Persist the final assistant text and emit `Done`.
+   (`MAX_TOOL_ROUNDS`). Each attempt reloads the active history from
+   storage, so a mid-turn compaction is picked up immediately.
+5. Persist the final assistant text and emit `Done`.
+
+Each round gets up to 3 attempts (`MAX_PROVIDER_ATTEMPTS`) with backoff;
+length-truncated empty rounds double the token budget (capped 32 768). A
+**context-length-exceeded** error ("context length", "maximum context",
+"too many tokens", "context_length_exceeded", "context limit") compacts the
+session **once per turn** and retries with the shrunken request — a bonus
+attempt on top of the normal budget.
 
 Cancellation (`Arc<AtomicBool>`) is checked between rounds and tools;
 cancelled calls get synthetic results so persisted history stays valid.
 Storage conventions (roles, `tool_name="tool_calls"`, args/result columns)
 are documented at the top of `agent.rs`.
 
+### Compaction & summary-row reconstruction
+
+`Agent::compact(session_id, focus, on_event) -> CompactionInfo` (also driven
+by `/compact [focus]` from the GUI send path and headless `--ask`):
+
+1. Load the full history and work in **complete turn groups** (a user
+   message plus everything up to the next user message — tool calls are
+   never split from their results).
+2. Choose the kept recent tail: the maximal suffix of complete turns whose
+   char-based estimate fits ~25% of `context_limit`, always including at
+   least the last 2 turns, starting at a clean user-message boundary.
+3. Summarize the older prefix with a dedicated provider call: a compression
+   system prompt ("preserve all key facts, decisions, file paths, URLs,
+   numbers, tool findings, open questions; bullet points; do not invent"),
+   a user message rendering the prefix (roles, tool names/args/results,
+   per-message rendering caps + a head/tail cap so the summarizer itself
+   cannot overflow), optional `Emphasize: <focus>`, and a 3000-token
+   completion budget. No tools are offered.
+4. Persist a `role="summary"` row: content = briefing, `tool_args` = id of
+   the first kept row (the **keep-boundary**). Nothing is deleted — the
+   full history remains for the UI.
+5. Emit `Compacted` and reset the usage record to the estimate of
+   (system prompt + summary + kept tail).
+
+**Reconstruction:** when a `summary` row exists, requests carry the system
+prompt + the LATEST summary as a labeled user message
+(`[Conversation summary]\n…`) + every row from its keep-boundary id on
+(the kept tail predates the summary row in storage; newer turns follow it).
+Pre-boundary rows are excluded from the model request but still render in
+the chat/history UI, with a collapsible compaction divider
+(`Role::System` + `UiMessage.summary`) at the compaction point. Repeated
+compaction folds the previous summary into the new one; the sanitize step
+still runs on the kept tail.
+
 ## The worker actor (app/worker.rs)
 
 The `Agent` owns a SQLite connection: `Send` but **not** `Sync`. Instead of
 sharing it behind a mutex, the GUI runs it on a dedicated thread:
 
-- UI → worker: `WorkerRequest` over an mpsc channel (`RunTurn`,
+- UI → worker: `WorkerRequest` over an mpsc channel (`RunTurn`, `Compact`,
   `NewSession`, `ListSessions`, `LoadSession`, `DeleteSession`, `ClearAll`,
   `Reconfigure`, `ListModels`, `SaveKey`/`DeleteKey`/`ProbeKey`,
   `ProbeProviderKey`, `Shutdown`), processed sequentially.

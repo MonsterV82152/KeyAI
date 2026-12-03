@@ -29,6 +29,16 @@ OpenAI-compatible endpoint.
 - **Local session history** — SQLite, 30-day retention by default, browse /
   resume / delete / clear-all in the app, `keyai --purge` on the CLI.
   Retention `0` keeps everything in memory only.
+- **Large context (1M tokens by default)** — the full conversation and full
+  tool results reach the model; no 20-message window, no payload trimming.
+  Set `context_limit` per provider to your model's real window.
+- **Conversation compaction** — type `/compact` (optionally
+  `/compact <focus instructions>`) to fold older turns into a concise
+  briefing, or let **autocompact** do it automatically at 80% context usage
+  (configurable). The full history stays in the database and the chat UI;
+  only the model context shrinks. A collapsible divider marks the
+  compaction point, and a context-overflow error from the provider triggers
+  an automatic compact-and-retry.
 - **BYOP onboarding & settings** — 13 provider presets, keyring storage,
   env-var overrides, model fetching and connection testing, live
   reconfiguration without losing the conversation.
@@ -132,6 +142,8 @@ re-running just updates the binding. On KDE/Sway/Hyprland, bind a key to
 | `keyai --toggle` | Toggle visibility (what the hotkey runs) |
 | `keyai --quit` | Ask the running instance to persist and quit |
 | `keyai --ask "PROMPT"` | Headless one-shot answer on stdout (tools on stderr) |
+| `keyai --ask "…" --continue` | One-shot that continues the most recent session |
+| `keyai --ask "/compact [focus]"` | Headless compaction of the most recent session |
 | `keyai --provider ID --ask "…"` | One-shot with a specific configured provider |
 | `printf '%s' "$KEY" \| keyai --set-key ID` | Store a piped API key in the OS keyring (never echoed) |
 | `keyai --purge` | Delete sessions older than the retention window |
@@ -145,6 +157,7 @@ In the popup:
 | --- | --- |
 | `Enter` | Send the prompt |
 | `Shift+Enter` | Newline in the prompt |
+| `/compact [focus]` | Compact the conversation (type it as the prompt) |
 | `Esc` | Hide the popup (or go back from History/Settings) |
 | `Ctrl+N` | New session |
 | `Ctrl+H` | History (browse, resume, delete sessions) |
@@ -176,6 +189,30 @@ Tools or `[tools.*]` in the config):
 File tools are confined to the configured roots (symlink/traversal-safe) and
 refuse sensitive paths (`.ssh`, `.env`, `*.pem`, `id_rsa*`, `*secret*`, …).
 Details: [docs/PRIVACY.md](docs/PRIVACY.md).
+
+## Context & compaction
+
+KeyAI keeps the **full conversation** in the model request — every message
+and every tool result, verbatim — up to the provider's `context_limit`
+(default **1 000 000 tokens**; set it to your model's real window in
+Settings → Providers or `[providers.<id>]`). Prompt usage is tracked from
+the provider's `usage.prompt_tokens` when available, with a chars/4 estimate
+as fallback.
+
+When usage reaches **80%** of the limit (`app.compact_threshold`), or when
+you type **`/compact`** (optionally `/compact <focus instructions>`), KeyAI
+summarizes the older turns into a briefing and keeps a clean recent tail
+(at least the last two complete turns, never splitting a tool call from its
+results). The summary is persisted as a `summary` row: the chat shows a
+collapsible "earlier conversation compacted" divider, the **full history
+stays in the database**, and subsequent requests carry only the latest
+summary plus the kept tail. If the provider rejects a request with a
+context-length error, KeyAI compacts once and retries automatically.
+
+Tuning: `app.autocompact` (default `true`), `app.compact_threshold`
+(default `0.8`), per-provider `context_limit`. See
+[docs/CONFIG.md](docs/CONFIG.md) and
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## Privacy
 
