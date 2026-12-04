@@ -53,6 +53,10 @@ pub struct AppConfig {
     pub session_retention_days: u32,
     pub theme: String,
     pub native_decorations: bool,
+    /// Keep the popup above other windows. Honored on the X11/XWayland
+    /// backend (`_NET_WM_STATE_ABOVE`); reasserted on every show because
+    /// X11 can drop the state across hide/show. Default `true`.
+    pub always_on_top: bool,
     /// Window backend; XWayland/X11 is the only supported backend for now.
     pub backend: String,
     pub window_width: f32,
@@ -83,6 +87,7 @@ impl Default for AppConfig {
             session_retention_days: 30,
             theme: "dark".to_string(),
             native_decorations: false,
+            always_on_top: true,
             backend: "x11".to_string(),
             window_width: 760.0,
             window_height: 520.0,
@@ -516,6 +521,25 @@ mod tests {
         assert_eq!(parsed.tools.web_fetch.renderer, "auto");
         assert_eq!(parsed.tools.web_fetch.reader_url, "https://r.jina.ai/");
         assert_eq!(parsed.tools.web_fetch.reader_api_key_env, None);
+    }
+
+    #[test]
+    fn always_on_top_defaults_true_round_trips_and_partial_parse() {
+        assert!(AppConfig::default().always_on_top);
+        assert!(Config::default().app.always_on_top);
+        // An explicit false survives a TOML round trip.
+        let mut config = Config::default();
+        config.app.always_on_top = false;
+        let text = toml::to_string_pretty(&config).unwrap();
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert_eq!(parsed, config);
+        assert!(!parsed.app.always_on_top);
+        // Old configs without the field still parse and default to true.
+        let old: Config = toml::from_str("version = 1\n[app]\nwarm_minutes = 5\n").unwrap();
+        assert!(old.app.always_on_top);
+        // Explicit true parses too.
+        let on: Config = toml::from_str("version = 1\n[app]\nalways_on_top = true\n").unwrap();
+        assert!(on.app.always_on_top);
     }
 
     #[test]

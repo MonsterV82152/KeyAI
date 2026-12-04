@@ -47,6 +47,16 @@ use state::AppState;
 use theme::Theme;
 use worker::{WorkerEvent, WorkerRequest, WorkerSpec};
 
+/// Map the `app.always_on_top` config flag to an egui window level.
+/// Pure so the mapping is unit-testable without a window.
+pub fn window_level(always_on_top: bool) -> egui::WindowLevel {
+    if always_on_top {
+        egui::WindowLevel::AlwaysOnTop
+    } else {
+        egui::WindowLevel::Normal
+    }
+}
+
 /// Which screen the popup shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum View {
@@ -79,7 +89,20 @@ pub struct KeyAiApp {
     worker_handle: Option<JoinHandle<()>>,
     worker_stopped: bool,
     logged_backend: bool,
+    /// Window level last applied from `config.app.always_on_top`; tracked so
+    /// `logic()` only sends a command when the setting changes, and `show()`
+    /// can reassert it (X11 may drop the above-state across hide/show).
+    window_level: egui::WindowLevel,
+    /// Deadline for re-sending the window level after startup. The
+    /// creation-time `_NET_WM_STATE_ABOVE` message can race the initial
+    /// window map and get dropped by the WM (observed with mutter), so the
+    /// level is reasserted for the first second while the window settles.
+    level_reassert_until: Option<Instant>,
 }
+
+/// How long after startup the window level keeps being reasserted (covers
+/// the WM's initial-map race; see `KeyAiApp::level_reassert_until`).
+const STARTUP_LEVEL_REASSERT: Duration = Duration::from_secs(1);
 
 impl KeyAiApp {
     /// Assemble the app. `spec` is `None` when no provider/key is usable, in
@@ -177,6 +200,7 @@ impl KeyAiApp {
                 }
             }
         }
+        let level = window_level(config.app.always_on_top);
         Self {
             state,
             theme,
@@ -196,6 +220,8 @@ impl KeyAiApp {
             worker_handle,
             worker_stopped: false,
             logged_backend: false,
+            window_level: level,
+            level_reassert_until: Some(Instant::now() + STARTUP_LEVEL_REASSERT),
         }
     }
 
@@ -288,11 +314,21 @@ impl KeyAiApp {
     }
 
     /// Show the popup and focus it, resuming the same conversation.
+    /// The window level is reasserted from the live config *after*
+    /// `Visible(true)`: X11 drops the above-state across hide/show, and
+    /// mutter ignores `_NET_WM_STATE` messages for unmapped windows, so the
+    /// map request must go out first.
     pub fn show(&mut self, ctx: &egui::Context) {
+        let level = window_level(self.config.app.always_on_top);
+        self.window_level = level;
         ctx.send_viewport_cmd(ViewportCommand::Visible(true));
+        ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
         ctx.send_viewport_cmd(ViewportCommand::Focus);
         self.state.show();
-        log::info!("shown (resume session {:?})", self.state.session_id);
+        log::info!(
+            "shown (resume session {:?}, window level {level:?})",
+            self.state.session_id
+        );
     }
 
     pub fn toggle(&mut self, ctx: &egui::Context) {
@@ -1303,11 +1339,28 @@ impl eframe::App for KeyAiApp {
         }
         self.drain_commands(ctx);
         self.drain_events();
-        // General settings that apply without a restart: theme + warm window.
+        // General settings that apply without a restart: theme, warm window,
+        // and the always-on-top window level.
         let theme = Theme::from_config(&self.config.app.theme);
         if theme != self.theme {
             self.theme = theme;
             theme::apply(ctx, theme);
+        }
+        let level = window_level(self.config.app.always_on_top);
+        if level != self.window_level {
+            self.window_level = level;
+            ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
+            log::info!("window level changed to {level:?}");
+        }
+        if let Some(deadline) = self.level_reassert_until {
+            if Instant::now() < deadline {
+                // Re-send until the WM has certainly mapped the window; keep
+                // frames ticking so an idle popup still covers the window.
+                ctx.send_viewport_cmd(ViewportCommand::WindowLevel(level));
+                ctx.request_repaint_after(Duration::from_millis(16));
+            } else {
+                self.level_reassert_until = None;
+            }
         }
         self.state.warm_minutes = self.config.app.warm_minutes;
         if !self.quitting && self.state.warm_expired(Instant::now()) {
@@ -1402,4 +1455,77 @@ fn db_path_for(config: &Config) -> Option<PathBuf> {
 /// Keyring account for a web-search adapter key.
 pub(crate) fn tool_account(provider: &str) -> String {
     format!("tool:web_search:{provider}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::secret::InMemoryStore;
+    use crate::testutil::{env_lock, EnvGuard};
+
+    #[test]
+    fn window_level_maps_always_on_top_flag() {
+        assert_eq!(window_level(true), egui::WindowLevel::AlwaysOnTop);
+        assert_eq!(window_level(false), egui::WindowLevel::Normal);
+    }
+
+    #[test]
+    fn show_reasserts_window_level_from_config() {
+        let _lock = env_lock();
+        let tmp = tempfile::tempdir().unwrap();
+        let _guard = EnvGuard::new(&["XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME"]);
+        std::env::set_var("XDG_CONFIG_HOME", tmp.path().join("cfg"));
+        std::env::set_var("XDG_DATA_HOME", tmp.path().join("data"));
+        std::env::set_var("XDG_STATE_HOME", tmp.path().join("state"));
+
+        let ctx = egui::Context::default();
+        let (_cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+        let mut app = KeyAiApp::new_headless(
+            &ctx,
+            Config::default(),
+            "openrouter".to_string(),
+            None,
+            cmd_rx,
+            Arc::new(InMemoryStore::new()),
+        );
+        assert_eq!(app.window_level, egui::WindowLevel::AlwaysOnTop);
+
+        // Viewport commands accumulate on the (pass-less) headless context;
+        // slice off what each action appended.
+        let commands_since =
+            |ctx: &egui::Context, from: usize| ctx.viewport(|v| v.commands[from..].to_vec());
+
+        // hide → show reasserts AlwaysOnTop alongside Visible(true)+Focus.
+        app.hide(&ctx);
+        let n = ctx.viewport(|v| v.commands.len());
+        app.show(&ctx);
+        let cmds = commands_since(&ctx, n);
+        assert!(cmds.contains(&ViewportCommand::WindowLevel(
+            egui::WindowLevel::AlwaysOnTop
+        )));
+        assert!(cmds.contains(&ViewportCommand::Visible(true)));
+        assert!(cmds.contains(&ViewportCommand::Focus));
+        // The map request must precede the level message: mutter ignores
+        // _NET_WM_STATE for unmapped windows.
+        let visible = cmds
+            .iter()
+            .position(|c| *c == ViewportCommand::Visible(true))
+            .unwrap();
+        let level_cmd = cmds
+            .iter()
+            .position(|c| matches!(c, ViewportCommand::WindowLevel(_)))
+            .unwrap();
+        assert!(visible < level_cmd);
+
+        // With the flag off, show reasserts Normal instead.
+        app.config.app.always_on_top = false;
+        app.hide(&ctx);
+        let n = ctx.viewport(|v| v.commands.len());
+        app.show(&ctx);
+        let cmds = commands_since(&ctx, n);
+        assert!(cmds.contains(&ViewportCommand::WindowLevel(egui::WindowLevel::Normal)));
+        assert!(!cmds.contains(&ViewportCommand::WindowLevel(
+            egui::WindowLevel::AlwaysOnTop
+        )));
+    }
 }

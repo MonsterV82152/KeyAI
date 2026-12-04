@@ -18,6 +18,9 @@ OpenAI-compatible endpoint.
 - **Warm hide/show** — hiding keeps the process and conversation alive;
   showing resumes instantly. After 10 hidden minutes (configurable) the
   process persists and quits; the next launch is a fresh session.
+- **Always on top** — the popup stays above other windows by default
+  (`app.always_on_top`, Settings → General). Honored on the X11/XWayland
+  backend and reasserted on every show, so hide/show cycles never drop it.
 - **Streaming answers** with Markdown rendering, stop button, and tool
   status lines. Tool research runs until the model answers — no hard round
   cutoff — with a soft wrap-up reminder and an optional safety cap

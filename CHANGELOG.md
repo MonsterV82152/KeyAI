@@ -14,6 +14,11 @@ Initial public release.
   themes, streaming Markdown answers, stop button, tool status lines.
 - **Warm hide/show**: hiding keeps the session alive; configurable warm
   window (default 10 min) then persists and quits. X11/XWayland backend.
+- **Always-on-top popup**: `app.always_on_top` (default **true**, Settings →
+  General) keeps the window above others via `WindowLevel::AlwaysOnTop`.
+  Honored on the X11/XWayland backend (`_NET_WM_STATE_ABOVE`) and reasserted
+  after startup and on every show, so the initial window map and hide/show
+  cycles never drop it. Applies live — no relaunch needed.
 - **Global hotkey**: `keyai --install-hotkey [BINDING]` /
   `--remove-hotkey` manage a dedicated GNOME custom-shortcut slot
   (default `Ctrl+Alt+Space`); other desktops get manual instructions.

@@ -933,6 +933,12 @@ fn general_tab(ui: &mut egui::Ui, st: &mut SettingsState, theme: Theme) {
         );
     });
     ui.checkbox(&mut app_cfg.native_decorations, "Native window decorations");
+    ui.checkbox(&mut app_cfg.always_on_top, "Always on top");
+    ui.label(
+        RichText::new("keep the popup above other windows (honored on x11/XWayland)")
+            .small()
+            .color(theme.muted()),
+    );
     ui.horizontal(|ui| {
         ui.label("Backend");
         egui::ComboBox::from_id_salt("keyai-set-backend")
@@ -963,7 +969,7 @@ fn general_tab(ui: &mut egui::Ui, st: &mut SettingsState, theme: Theme) {
     });
     ui.add_space(6.0);
     ui.label(
-        RichText::new("Backend, decorations, and window size apply on next launch. Theme, warm window, and retention apply immediately.")
+        RichText::new("Backend, decorations, and window size apply on next launch. Theme, warm window, retention, and always-on-top apply immediately (the level is reasserted on every show).")
             .small()
             .color(theme.muted()),
     );

@@ -34,6 +34,7 @@ warm_minutes = 10              # hidden minutes before the process persists & qu
 session_retention_days = 30    # days to keep sessions; 0 = in-memory only
 theme = "dark"                 # "dark" | "light"
 native_decorations = false     # true = OS title bar instead of the borderless popup
+always_on_top = true           # keep the popup above other windows (x11/XWayland)
 backend = "x11"                # "x11" | "wayland" — see note below
 window_width = 760.0           # pixels
 window_height = 520.0          # pixels
@@ -120,6 +121,14 @@ max_bytes = 262144             # 256 KiB cap per read
   reminder is **request-only guidance**: it is never persisted to storage
   or shown in the UI, and the model may still continue. `0` disables
   reminders. Default `6`.
+- **`always_on_top`** — when `true` (default), the popup is created with
+  `WindowLevel::AlwaysOnTop` and stays above other windows. The level is
+  **reasserted right after startup and on every show**: X11 window managers
+  can drop the above-state when it races the initial window map or across
+  hide/show cycles. Honored on the default **X11/XWayland** backend
+  (`_NET_WM_STATE_ABOVE`); native Wayland has no always-on-top protocol, so
+  the flag is a no-op there. Applies immediately when changed in Settings →
+  General — no relaunch needed.
 - **`backend`** — `x11` (default) removes `WAYLAND_DISPLAY`/`WAYLAND_SOCKET`
   before creating the window, so on Wayland sessions KeyAI runs through
   **XWayland**. This is required for hide/show: winit 0.30 ignores

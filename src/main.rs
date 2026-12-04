@@ -169,11 +169,17 @@ fn run_gui(cli: &Cli, config: Config, config_path: std::path::PathBuf) -> Result
             let forwarder: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> =
                 Arc::new(Mutex::new(None));
 
+            let level = keyai::app::window_level(config.app.always_on_top);
+            log::info!(
+                "window level at creation: {level:?} (always_on_top={})",
+                config.app.always_on_top
+            );
             let viewport = egui::ViewportBuilder::default()
                 .with_decorations(config.app.native_decorations)
                 .with_transparent(true)
                 .with_inner_size([config.app.window_width, config.app.window_height])
                 .with_resizable(false)
+                .with_window_level(level)
                 .with_title("KeyAI")
                 .with_app_id("dev.keyai.KeyAI");
             let options = eframe::NativeOptions {
