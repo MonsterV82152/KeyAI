@@ -906,6 +906,32 @@ fn general_tab(ui: &mut egui::Ui, st: &mut SettingsState, theme: Theme) {
         .small()
         .color(theme.muted()),
     );
+    ui.horizontal(|ui| {
+        ui.label("Tool round cap");
+        ui.add(
+            egui::DragValue::new(&mut app_cfg.max_tool_rounds)
+                .range(0..=1000)
+                .speed(1),
+        );
+        ui.label(
+            RichText::new("0 = unlimited; a cap forces a final answer without tools")
+                .small()
+                .color(theme.muted()),
+        );
+    });
+    ui.horizontal(|ui| {
+        ui.label("Wrap-up reminder");
+        ui.add(
+            egui::DragValue::new(&mut app_cfg.tool_round_reminder)
+                .range(0..=1000)
+                .speed(1),
+        );
+        ui.label(
+            RichText::new("tool rounds before nudging the model to conclude (0 = off)")
+                .small()
+                .color(theme.muted()),
+        );
+    });
     ui.checkbox(&mut app_cfg.native_decorations, "Native window decorations");
     ui.horizontal(|ui| {
         ui.label("Backend");

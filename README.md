@@ -19,7 +19,9 @@ OpenAI-compatible endpoint.
   showing resumes instantly. After 10 hidden minutes (configurable) the
   process persists and quits; the next launch is a fresh session.
 - **Streaming answers** with Markdown rendering, stop button, and tool
-  status lines.
+  status lines. Tool research runs until the model answers — no hard round
+  cutoff — with a soft wrap-up reminder and an optional safety cap
+  (`app.tool_round_reminder`, `app.max_tool_rounds`).
 - **Built-in tools** — `web_search` (keyless Bing/DuckDuckGo/Mojeek fallback
   chain; Brave, Tavily, self-hosted SearXNG optional), `web_fetch` (reads a
   page's full text so answers aren't limited to search snippets — and renders

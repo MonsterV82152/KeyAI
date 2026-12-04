@@ -156,9 +156,28 @@ result }`, `Done { full_text }`, `Retry { attempt, reason }`, `Error`,
    is managed by compaction, not trimming.
 4. Stream one provider round. On tool calls: persist the call message,
    execute each call (failures become `{"error": …}` results so the model
-    can react), persist results, loop — at most **6** rounds
-   (`MAX_TOOL_ROUNDS`). Each attempt reloads the active history from
-   storage, so a mid-turn compaction is picked up immediately.
+   can react), persist results, and loop. Rounds are **unbounded by
+   default** — the turn ends when the model answers without tool calls (or
+   on cancellation/error). Two controls shape long research turns:
+   - **Soft wrap-up reminder** (`app.tool_round_reminder`, default 6; 0
+     disables): once that many tool rounds have completed, a labeled
+     reminder ("you have already used N tool calls … stop calling tools and
+     write your final answer now") is appended as the **last request
+     message**, re-injected every 4 rounds (6, 10, 14, … completed). It is
+     request-only guidance — never persisted to storage or shown in the UI —
+     and the model may still continue.
+   - **Optional safety cap** (`app.max_tool_rounds`, default 0 = unlimited):
+     when a nonzero ceiling is reached, the agent forces ONE final provider
+     call with **tools disabled** (empty schemas) plus a "tool budget
+     reached; write your final answer now" instruction, using the normal
+     retry/adaptive-budget robustness. The result is **guaranteed
+     non-empty**: if it still comes back empty (or fails after retries), a
+     canned fallback message is persisted instead — the turn never ends
+     with `Done{""}`.
+
+   Each attempt reloads the active history from storage, so a mid-turn
+   compaction is picked up immediately. Transient instructions are appended
+   after sanitization, so tool-call/tool-result integrity is preserved.
 5. Persist the final assistant text and emit `Done`.
 
 Each round gets up to 3 attempts (`MAX_PROVIDER_ATTEMPTS`) with backoff;

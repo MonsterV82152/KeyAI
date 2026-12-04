@@ -39,6 +39,8 @@ window_width = 760.0           # pixels
 window_height = 520.0          # pixels
 autocompact = true             # compact automatically at the threshold below
 compact_threshold = 0.8        # fraction of context_limit (0.0–1.0]; 0.8 = 80%
+max_tool_rounds = 0            # tool-round safety ceiling per turn; 0 = unlimited
+tool_round_reminder = 6        # tool rounds before the soft wrap-up reminder; 0 = off
 
 [providers.openrouter]         # one table per provider; the key is its id
 preset = "openrouter"          # preset id (see docs/PROVIDERS.md)
@@ -103,6 +105,21 @@ max_bytes = 262144             # 256 KiB cap per read
   autocompact, in `(0.0, 1.0]`; default `0.8` (80%). Also editable in
   Settings → General. A context-length-exceeded provider error triggers a
   one-time compact-and-retry regardless of the threshold.
+- **`max_tool_rounds`** — runaway safety ceiling on tool-call rounds per
+  turn. **`0` (default) means unlimited**: the agent keeps calling tools
+  until the model writes a final answer (there is no hard cutoff). When a
+  nonzero cap is reached, KeyAI forces ONE final provider call with tools
+  disabled and an instruction to answer from the gathered information; if
+  that still yields empty text after retries, a non-empty fallback message
+  is used — the turn never ends with an empty answer. Both fields are
+  editable in Settings → General.
+- **`tool_round_reminder`** — completed tool rounds after which a soft
+  wrap-up reminder is injected into provider requests ("you have already
+  used N tool calls … stop calling tools and write your final answer now"),
+  re-injected every 4 rounds thereafter (6, 10, 14, … by default). The
+  reminder is **request-only guidance**: it is never persisted to storage
+  or shown in the UI, and the model may still continue. `0` disables
+  reminders. Default `6`.
 - **`backend`** — `x11` (default) removes `WAYLAND_DISPLAY`/`WAYLAND_SOCKET`
   before creating the window, so on Wayland sessions KeyAI runs through
   **XWayland**. This is required for hide/show: winit 0.30 ignores
@@ -221,7 +238,10 @@ provider = "auto"
 - `active_provider` must name an existing `[providers.<id>]`;
 - every `base_url` must pass the URL policy above;
 - every `context_limit` must be greater than 0;
-- `app.compact_threshold` must be in `(0.0, 1.0]`.
+- `app.compact_threshold` must be in `(0.0, 1.0]`;
+- `app.max_tool_rounds` and `app.tool_round_reminder` are unsigned (`>= 0`
+  by type; negative values fail to parse). `0` means unlimited / disabled
+  respectively.
 
 Errors name the file/provider and exit non-zero (GUI: shown in the settings
 error banner) rather than silently falling back.

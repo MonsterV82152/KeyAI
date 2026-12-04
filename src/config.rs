@@ -39,6 +39,10 @@ impl Default for Config {
     }
 }
 
+/// Default [`AppConfig::tool_round_reminder`]: the soft wrap-up reminder
+/// starts once this many tool rounds have completed in a turn.
+pub const DEFAULT_TOOL_ROUND_REMINDER: u32 = 6;
+
 /// Application-level (non-provider) settings.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -59,6 +63,17 @@ pub struct AppConfig {
     pub autocompact: bool,
     /// Fraction of `context_limit` (0.0–1.0] that triggers autocompact.
     pub compact_threshold: f32,
+    /// Runaway safety ceiling on tool-call rounds per turn. `0` (default)
+    /// means unlimited: the agent keeps calling tools until the model writes
+    /// a final answer. When a nonzero cap is reached, the agent forces ONE
+    /// final provider call with tools disabled and guarantees a non-empty
+    /// answer (falling back to a canned message if needed).
+    pub max_tool_rounds: u32,
+    /// Completed tool rounds after which a soft wrap-up reminder is injected
+    /// into provider requests, nudging the model to conclude (re-injected
+    /// every 4 rounds thereafter). Request-only guidance — never persisted
+    /// to storage or shown in the UI. `0` disables reminders.
+    pub tool_round_reminder: u32,
 }
 
 impl Default for AppConfig {
@@ -73,6 +88,8 @@ impl Default for AppConfig {
             window_height: 520.0,
             autocompact: true,
             compact_threshold: 0.8,
+            max_tool_rounds: 0,
+            tool_round_reminder: DEFAULT_TOOL_ROUND_REMINDER,
         }
     }
 }
@@ -600,6 +617,33 @@ mod tests {
         let parsed: Config = toml::from_str("version = 1\n").unwrap();
         assert!(parsed.app.autocompact);
         assert_eq!(parsed.app.compact_threshold, 0.8);
+    }
+
+    #[test]
+    fn tool_round_settings_defaults_round_trip_and_validation() {
+        let config = Config::default();
+        assert_eq!(config.app.max_tool_rounds, 0); // unlimited by default
+        assert_eq!(config.app.tool_round_reminder, DEFAULT_TOOL_ROUND_REMINDER);
+        assert_eq!(config.app.tool_round_reminder, 6);
+        config.validate().unwrap();
+        // Nonzero cap / disabled reminder survive a TOML round trip.
+        let mut config = Config::default();
+        config.app.max_tool_rounds = 12;
+        config.app.tool_round_reminder = 0;
+        let text = toml::to_string_pretty(&config).unwrap();
+        let parsed: Config = toml::from_str(&text).unwrap();
+        assert_eq!(parsed.app.max_tool_rounds, 12);
+        assert_eq!(parsed.app.tool_round_reminder, 0);
+        parsed.validate().unwrap();
+        // Old configs without the fields load with the defaults.
+        let old: Config = toml::from_str("version = 1\n[app]\nwarm_minutes = 5\n").unwrap();
+        assert_eq!(old.app.max_tool_rounds, 0);
+        assert_eq!(old.app.tool_round_reminder, 6);
+        // u32 fields are >= 0 by type; negative values fail to parse.
+        assert!(toml::from_str::<Config>("version = 1\n[app]\nmax_tool_rounds = -1\n").is_err());
+        assert!(
+            toml::from_str::<Config>("version = 1\n[app]\ntool_round_reminder = -1\n").is_err()
+        );
     }
 
     #[test]

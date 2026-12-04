@@ -25,10 +25,17 @@ Initial public release.
 - **Streaming provider**: OpenAI-compatible chat completions over SSE with
   cancellation, one network/5xx retry, tool-less retry on tool-related 400,
   friendly auth errors, `GET /models` listing.
-- **Agent loop**: up to 6 tool rounds per turn, **full history retention**
-  (no message-count window, tool payloads sent verbatim), sanitized tool
-  exchanges, injection-aware system prompt, 3-attempt provider retries with
-  adaptive token-budget bumps.
+- **Agent loop**: **unbounded tool rounds** — the model keeps calling tools
+  until it writes a final answer (the hard 6-round cutoff is gone; it used to
+  end long research turns with an empty answer). A soft **wrap-up reminder**
+  nudges it to conclude after `app.tool_round_reminder` tool rounds
+  (default 6, re-injected every 4 rounds; request-only, never persisted), and
+  an optional `app.max_tool_rounds` safety cap (default **0 = unlimited**)
+  forces one final tools-disabled answer that is **guaranteed non-empty**
+  (canned fallback if the model still returns nothing). **Full history
+  retention** (no message-count window, tool payloads sent verbatim),
+  sanitized tool exchanges, injection-aware system prompt, 3-attempt
+  provider retries with adaptive token-budget bumps.
 - **Large context**: per-provider `context_limit` (default **1 000 000
   tokens**, Settings → Providers) — match it to your model's window.
   Provider `usage.prompt_tokens` is captured from stream-end usage chunks
